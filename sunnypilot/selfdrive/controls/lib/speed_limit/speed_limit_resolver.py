@@ -12,6 +12,7 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
@@ -81,7 +82,9 @@ class SpeedLimitResolver:
     self._antic_sign = None
     try:
       self._sign_mem = SpeedLimitSignMemory()
+      cloudlog.warning(f"banrig sign memory: {len(self._sign_mem.signs)} signs, {self._sign_mem.path}")
     except Exception:
+      cloudlog.exception("banrig sign memory init failed")
       self._sign_mem = None
 
   def update_speed_limit_states(self) -> None:
@@ -206,6 +209,9 @@ class SpeedLimitResolver:
         cand_limit, cand_dist, cand_sign = mem_limit, mem_dist, mem_sign
 
     if cand_limit > 0.:
+      if abs(cand_limit - self._antic_limit) > 0.1:
+        cloudlog.warning(f"banrig anticipate: limit {cand_limit * 3.6:.0f} km/h in {cand_dist:.0f} m, "
+                         f"from {'memory' if cand_sign is not None else 'map'}, car {car_limit * 3.6:.0f}")
       self._antic_limit = cand_limit
       self._antic_remaining = cand_dist + ANTIC_HOLD
       self._antic_sign = cand_sign
@@ -239,6 +245,7 @@ class SpeedLimitResolver:
     try:
       speed_limit, distance, source = self._anticipate_map_limit(source, speed_limit, distance, sm)
     except Exception:
+      cloudlog.exception("banrig anticipate failed")
       self._antic_limit, self._antic_remaining, self._antic_sign = 0., 0., None
 
     return speed_limit, distance, source
