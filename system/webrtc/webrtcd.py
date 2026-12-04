@@ -206,7 +206,18 @@ class StreamRequestBody:
 async def get_stream(request: 'web.Request'):
   stream_dict, debug_mode = request.app['streams'], request.app['debug']
   raw_body = await request.json()
-  body = StreamRequestBody(**raw_body)
+  # RiView compat: ignore unknown keys (e.g. "enabled"), map renamed services, drop unknown ones
+  from cereal.services import SERVICE_LIST
+  legacy = {"extrinsicsCalibration": "liveCalibration", "narrowRoadCameraState": "roadCameraState", "vehicleParameters": "liveParameters"}
+  known_keys = ("sdp", "cameras", "bridge_services_in", "bridge_services_out")
+  body = StreamRequestBody(**{k: v for k, v in raw_body.items() if k in known_keys})
+  outs = []
+  for s in body.bridge_services_out:
+    s2 = s if s in SERVICE_LIST else legacy.get(s)
+    if s2 in SERVICE_LIST and s2 not in outs:
+      outs.append(s2)
+  body.bridge_services_out = outs
+  body.bridge_services_in = [s for s in body.bridge_services_in if s in SERVICE_LIST]
 
   try:
     session = StreamSession(body.sdp, body.cameras, body.bridge_services_in, body.bridge_services_out, debug_mode)
