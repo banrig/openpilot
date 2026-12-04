@@ -163,8 +163,8 @@ class SpeedLimitSignMemory:
   @staticmethod
   def gps_ok(gps) -> bool:
     try:
-      return bool(gps.hasFix) and 0. < gps.horizontalAccuracy < 25. and gps.speed > 3. and abs(gps.latitude) > 1. \
-             and abs(time.time() - gps.unixTimestampMillis * 1e-3) < 3.
+      # no wall-clock check here: the device clock may be off when there is no internet
+      return bool(gps.hasFix) and 0. < gps.horizontalAccuracy < 25. and gps.speed > 3. and abs(gps.latitude) > 1.
     except Exception:
       return False
 
