@@ -4,6 +4,8 @@ import argparse
 import asyncio
 import json
 import uuid
+import time
+import os
 import logging
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
@@ -42,12 +44,22 @@ class CerealOutgoingMessageProxy:
 
     return msg_dict
 
+  # banrig: rate limit per service, JSON-encoding 100 Hz services starved selfdrive (commIssue)
+  MIN_DT = {'modelV2': 0.1, 'deviceState': 0.5, 'liveMapDataSP': 0.5, 'gpsLocationExternal': 0.5}
+  DEFAULT_MIN_DT = 0.05
+
   def update(self):
     # this is blocking in async context...
     self.sm.update(0)
+    now = time.monotonic()
+    if not hasattr(self, '_last_sent'):
+      self._last_sent = {}
     for service, updated in self.sm.updated.items():
       if not updated:
         continue
+      if now - self._last_sent.get(service, 0.) < self.MIN_DT.get(service, self.DEFAULT_MIN_DT):
+        continue
+      self._last_sent[service] = now
       msg_dict = self.to_json(self.sm[service])
       mono_time, valid = self.sm.logMonoTime[service], self.sm.valid[service]
       outgoing_msg = {"type": service, "logMonoTime": mono_time, "valid": valid, "data": msg_dict}
@@ -100,7 +112,7 @@ class CerealProxyRunner:
         break
       except Exception:
         self.logger.exception("Cereal outgoing proxy failure")
-      await asyncio.sleep(0.01)
+      await asyncio.sleep(0.02)
 
 
 class DynamicPubMaster(messaging.PubMaster):
@@ -262,6 +274,11 @@ async def on_shutdown(app: 'web.Application'):
 
 
 def webrtcd_thread(host: str, port: int, debug: bool):
+  # banrig: lowest CPU priority so streaming can never starve driving processes
+  try:
+    os.nice(19)
+  except Exception:
+    pass
   logging.basicConfig(level=logging.CRITICAL, handlers=[logging.StreamHandler()])
   logging_level = logging.DEBUG if debug else logging.INFO
   logging.getLogger("WebRTCStream").setLevel(logging_level)
