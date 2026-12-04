@@ -74,6 +74,10 @@ class SpeedLimitResolver:
     self.speed_limit_final_last = 0.
     self.speed_limit_offset = 0.
 
+    # banrig: anticipate lower map limit ahead even with car_state_priority (brake ~200 m before the sign)
+    self._antic_limit = 0.
+    self._antic_remaining = 0.
+
   def update_speed_limit_states(self) -> None:
     self.speed_limit_final = self.speed_limit + self.speed_limit_offset
 
@@ -167,6 +171,32 @@ class SpeedLimitResolver:
 
     return SpeedLimitSource.none
 
+  def _anticipate_map_limit(self, source, speed_limit: float, distance: float):
+    """banrig: with car_state_priority, start braking for a lower map limit ahead before the car sees the sign.
+    Hold the anticipated limit up to ANTIC_HOLD m past the expected sign until the car reports it."""
+    ANTIC_HOLD = 120.  # m
+    if self.policy != Policy.car_state_priority or source != SpeedLimitSource.car:
+      self._antic_limit, self._antic_remaining = 0., 0.
+      return speed_limit, distance, source
+
+    car_limit = self.limit_solutions[SpeedLimitSource.car]
+    map_limit = self.limit_solutions[SpeedLimitSource.map]
+    map_dist = self.distance_solutions[SpeedLimitSource.map]
+
+    # new anticipation: map reports a lower limit ahead within the adapt distance
+    if map_dist > 0. and 0. < map_limit < car_limit - 1.:
+      self._antic_limit = map_limit
+      self._antic_remaining = map_dist + ANTIC_HOLD
+    else:
+      self._antic_remaining = max(0., self._antic_remaining - self.v_ego * DT_MDL)
+
+    # drop when the car already reports the lower limit, or hold distance is used up
+    if self._antic_limit <= 0. or self._antic_remaining <= 0. or car_limit <= self._antic_limit + 0.5:
+      self._antic_limit, self._antic_remaining = 0., 0.
+      return speed_limit, distance, source
+
+    return self._antic_limit, max(0., self._antic_remaining - ANTIC_HOLD), SpeedLimitSource.map
+
   def _resolve_limit_sources(self, sm: messaging.SubMaster) -> tuple[float, float, custom.LongitudinalPlanSP.SpeedLimit.Source]:
     """Get limit solutions from each data source"""
     self._get_from_car_state(sm)
@@ -175,6 +205,11 @@ class SpeedLimitResolver:
     source = self._get_source_solution_according_to_policy()
     speed_limit = self.limit_solutions[source] if source else 0.
     distance = self.distance_solutions[source] if source else 0.
+
+    try:
+      speed_limit, distance, source = self._anticipate_map_limit(source, speed_limit, distance)
+    except Exception:
+      self._antic_limit, self._antic_remaining = 0., 0.
 
     return speed_limit, distance, source
 
