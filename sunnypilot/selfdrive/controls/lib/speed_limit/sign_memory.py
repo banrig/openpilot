@@ -13,7 +13,7 @@ import os
 import time
 
 EARTH_R = 6371000.
-ANTICIPATE_DIST = 300.   # m before the sign to start slowing down
+ANTICIPATE_DIST = 200.   # m before the sign to start slowing down
 MATCH_DIST = 40.         # m, same sign if closer than this (and same direction)
 MATCH_BEARING = 40.      # deg
 APPROACH_BEARING = 35.   # deg, max difference between our heading and the sign's direction
