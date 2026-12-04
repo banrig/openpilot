@@ -208,9 +208,14 @@ async def get_stream(request: 'web.Request'):
   raw_body = await request.json()
   body = StreamRequestBody(**raw_body)
 
-  session = StreamSession(body.sdp, body.cameras, body.bridge_services_in, body.bridge_services_out, debug_mode)
-  answer = await session.get_answer()
-  session.start()
+  try:
+    session = StreamSession(body.sdp, body.cameras, body.bridge_services_in, body.bridge_services_out, debug_mode)
+    answer = await session.get_answer()
+    session.start()
+  except Exception:
+    import traceback
+    tb = traceback.format_exc().strip().splitlines()
+    return web.Response(status=500, text=" | ".join(tb[-4:]))
 
   stream_dict[session.identifier] = session
 
