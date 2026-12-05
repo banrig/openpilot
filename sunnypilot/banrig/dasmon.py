@@ -32,7 +32,7 @@ def decode_das_status2(dat: bytes):
   return (v >> 26) & 0x1f, (v >> 48) & 0xf    # ACC_report, longCollisionWarning
 
 
-def main():
+def _run():
   try:
     os.nice(15)
   except Exception:
@@ -74,6 +74,16 @@ def main():
       last_log = now
 
     time.sleep(0.05)
+
+
+def main():
+  # never exit: a dead process would show as 'process not running' and block engagement
+  while True:
+    try:
+      _run()
+    except Exception:
+      cloudlog.exception("banrig_dasmon failed, restarting")
+      time.sleep(5.)
 
 
 if __name__ == "__main__":
