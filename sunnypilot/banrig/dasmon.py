@@ -23,6 +23,10 @@ DAS_CONTROL = 0x2B9   # 697
 DAS_BUSES = (0, 2, 128, 130)
 COLORS = {0: "NONE", 1: "RED", 2: "GREEN", 3: "YELLOW"}
 ACC_REPORT_NAMES = {0: "NONE", 1: "CIPV", 6: "STOP_SIGN", 7: "TRAFFIC_LIGHT", 23: "CAMERA_ONLY"}
+# navigation -> autopilot map data (undecoded, logged raw to find out what Tesla sends while navigating)
+NAV_IDS = {0x238: "UI_driverAssistMapData", 0x3C8: "UI_driverAssistMapData_S"}   # 568, 968 (vehicle bus 1)
+NAV_BUSES = (1, 129)
+NAV_MIN_DT = 1.0
 
 
 def decode_das_road(dat: bytes):
@@ -53,11 +57,22 @@ class DasMonitor:
     self.ctrl = (0, 0)                 # aebEvent, accState (Tesla DAS original, camera side only)
     self.last_key = None
     self.last_log = 0.
+    self.nav_last = {}                 # address -> (payload, monotonic time of last log)
+
+  def _nav(self, address, dat):
+    prev = self.nav_last.get(address)
+    now = time.monotonic()
+    if prev is not None and (prev[0] == dat or now - prev[1] < NAV_MIN_DT):
+      return
+    self.nav_last[address] = (bytes(dat), now)
+    cloudlog.event("banrig_nav", error=True, msg_id=hex(address), name=NAV_IDS[address], dat=bytes(dat).hex())
 
   def update(self, can_list):
     for _, frames in can_list:
       for address, dat, src in frames:
-        if address == DAS_ROAD and len(dat) == 6 and src in DAS_BUSES:
+        if address in NAV_IDS and src in NAV_BUSES:
+          self._nav(address, dat)
+        elif address == DAS_ROAD and len(dat) == 6 and src in DAS_BUSES:
           self.color, self.stop = decode_das_road(dat)
         elif address == DAS_STATUS2 and len(dat) == 8 and src in DAS_BUSES:
           self.report, self.lcw = decode_das_status2(dat)
