@@ -208,6 +208,11 @@ class SpeedLimitResolver:
       if mem_limit > 0. and (cand_limit <= 0. or mem_dist < cand_dist):
         cand_limit, cand_dist, cand_sign = mem_limit, mem_dist, mem_sign
 
+    # banrig: anticipate only a village entry (car limit >= 65 km/h down to <= 55 km/h),
+    # never lower limits inside a village (e.g. a 30 zone)
+    if not (car_limit >= 65. / 3.6 and 0. < cand_limit <= 55. / 3.6):
+      cand_limit, cand_dist, cand_sign = 0., 0., None
+
     if cand_limit > 0.:
       if abs(cand_limit - self._antic_limit) > 0.1:
         cloudlog.warning(f"banrig anticipate: limit {cand_limit * 3.6:.0f} km/h in {cand_dist:.0f} m, "
