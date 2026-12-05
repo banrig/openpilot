@@ -32,6 +32,32 @@ def decode_das_status2(dat: bytes):
   return (v >> 26) & 0x1f, (v >> 48) & 0xf    # ACC_report, longCollisionWarning
 
 
+class DasMonitor:
+  """In-process variant used by card: scans the CAN list card already has (no extra 'can' subscriber,
+  a separate subscriber to 'can' caused commIssue). Logging only."""
+  def __init__(self):
+    self.color, self.stop, self.report, self.lcw = 0, 127.5, 0, 0
+    self.last_key = None
+    self.last_log = 0.
+
+  def update(self, can_list):
+    for _, frames in can_list:
+      for address, dat, src in frames:
+        if address == DAS_ROAD and len(dat) == 6 and src in DAS_BUSES:
+          self.color, self.stop = decode_das_road(dat)
+        elif address == DAS_STATUS2 and len(dat) == 8 and src in DAS_BUSES:
+          self.report, self.lcw = decode_das_status2(dat)
+
+    stop_bucket = self.stop if self.stop >= 127. else round(self.stop / 5.) * 5
+    key = (self.color, stop_bucket, self.report, self.lcw)
+    now = time.monotonic()
+    if key != self.last_key and now - self.last_log > 0.2:
+      cloudlog.event("banrig_das", error=True, light=COLORS.get(self.color, str(self.color)), stop_line_m=self.stop,
+                     acc_report=ACC_REPORT_NAMES.get(self.report, str(self.report)), lcw=self.lcw)
+      self.last_key = key
+      self.last_log = now
+
+
 def _run():
   try:
     os.nice(15)
