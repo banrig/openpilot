@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""
+banrig: Tesla DAS monitor - logging only, controls nothing.
+
+Logs changes of the Tesla autopilot ECU's view of traffic lights / stop lines
+(CAN 0x25D DAS_road: DAS_trafficLightColor, DAS_stopLineDist) and of its ACC target type
+(CAN 0x389 DAS_status2: DAS_ACC_report, DAS_longCollisionWarning) together with GPS and speed.
+Written as error-level cloudlog events, so they are kept in the uploaded qlog.
+Low CPU: reads only the latest CAN batch 20x per second at low priority.
+"""
+import os
+import time
+
+import cereal.messaging as messaging
+from openpilot.common.gps import get_gps_location_service
+from openpilot.common.params import Params
+from openpilot.common.swaglog import cloudlog
+
+DAS_ROAD = 0x25D      # 605
+DAS_STATUS2 = 0x389   # 905
+DAS_BUSES = (0, 2, 128, 130)
+COLORS = {0: "NONE", 1: "RED", 2: "GREEN", 3: "YELLOW"}
+ACC_REPORT_NAMES = {0: "NONE", 1: "CIPV", 6: "STOP_SIGN", 7: "TRAFFIC_LIGHT", 23: "CAMERA_ONLY"}
+
+
+def decode_das_road(dat: bytes):
+  return dat[3] & 0x7, dat[2] * 0.5          # color, stop line distance [m] (127.5 = none)
+
+
+def decode_das_status2(dat: bytes):
+  v = int.from_bytes(dat, "little")
+  return (v >> 26) & 0x1f, (v >> 48) & 0xf    # ACC_report, longCollisionWarning
+
+
+def main():
+  try:
+    os.nice(15)
+  except Exception:
+    pass
+
+  gps_svc = get_gps_location_service(Params())
+  can_sock = messaging.sub_sock("can", conflate=True, timeout=100)
+  sm = messaging.SubMaster([gps_svc, "carState"])
+
+  color, stop, report, lcw = 0, 127.5, 0, 0
+  last_key = None
+  last_log = 0.
+  cloudlog.event("banrig_das_start", error=True)
+
+  while True:
+    msg = messaging.recv_one_or_none(can_sock)
+    sm.update(0)
+    if msg is not None:
+      for c in msg.can:
+        if c.src not in DAS_BUSES:
+          continue
+        if c.address == DAS_ROAD and len(c.dat) == 6:
+          color, stop = decode_das_road(c.dat)
+        elif c.address == DAS_STATUS2 and len(c.dat) == 8:
+          report, lcw = decode_das_status2(c.dat)
+
+    stop_bucket = stop if stop >= 127. else round(stop / 5.) * 5
+    key = (color, stop_bucket, report, lcw)
+    now = time.monotonic()
+    if key != last_key and now - last_log > 0.2:
+      gps = sm[gps_svc]
+      cloudlog.event("banrig_das", error=True,
+                     light=COLORS.get(color, str(color)), stop_line_m=stop,
+                     acc_report=ACC_REPORT_NAMES.get(report, str(report)), lcw=lcw,
+                     v_kph=round(sm["carState"].vEgo * 3.6, 1),
+                     lat=round(gps.latitude, 6), lon=round(gps.longitude, 6), brg=round(gps.bearingDeg),
+                     gps_ok=bool(gps.hasFix))
+      last_key = key
+      last_log = now
+
+    time.sleep(0.05)
+
+
+if __name__ == "__main__":
+  main()
