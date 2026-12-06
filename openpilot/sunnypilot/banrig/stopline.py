@@ -4,7 +4,7 @@ banrig: brake for the stop line / traffic light the Tesla autopilot ECU reports 
 card (DasMonitor) writes the latest DAS_road values to a small file in /dev/shm, the longitudinal planner reads it
 and adds one more accel candidate (the planner takes the minimum of all candidates, so this can only slow down):
 
-  * stop line without a traffic light (stop sign, give way, turn): slow smoothly to SLOW_SPEED at the line, hold it
+  * stop line without a traffic light (stop sign, give way, turn): slow smoothly to SLOW_SPEED SLOW_MARGIN before the line, hold it
     there until the driver presses gas or the line is passed. Never stops.
   * red / yellow light (only with RED_STOP_ENABLED): stop smoothly before the line. Only if it can be done with <= RED_COMMIT_DECEL when the light
     is first seen (a late yellow is driven through, like a driver would). Released by green or gas.
@@ -21,10 +21,12 @@ SHARE_MAX_AGE = 1.0       # s, older data is ignored by the planner
 NO_LINE = 127.0           # m, DAS_stopLineDist 127.5 = nothing ahead
 NONE, RED, GREEN, YELLOW = 0, 1, 2, 3
 
-SLOW_SPEED = 25. / 3.6    # m/s at a stop line without light
-SLOW_GAIN = 1.2           # brake a bit more than the exact kinematic need, so the speed is reached before the line
-SLOW_START = -0.3         # m/s^2, start slowing when the needed decel is stronger than this
-SLOW_MAX_DECEL = -1.2     # m/s^2
+SLOW_SPEED = 30. / 3.6    # m/s at a stop line without light
+SLOW_MARGIN = 10.         # m, reach SLOW_SPEED this far before the line
+SLOW_START = -1.0         # m/s^2, start slowing when the needed decel reaches this (50 km/h: ~70 m before the line)
+SLOW_MAX_DECEL = -1.5     # m/s^2
+# once started, slowing is latched for the line: the first version re-decided every cycle and toggled between
+# braking and cruise acceleration (+1.0) at the threshold, which jerked 3x before every line
 
 STOP_MARGIN = 2.0         # m, stop this much before the reported line
 STOP_GAIN = 1.1
@@ -69,6 +71,7 @@ class StopLinePlanner:
     self.red = False           # committed to stop for red / yellow
     self.red_skipped = False   # red / yellow seen too late, driving through
     self.green_t = 0.
+    self.slowing = False
 
   def update(self, das, v_ego, v_cruise, gas_pressed, engaged):
     """returns (accel, should_stop) or None"""
@@ -128,12 +131,15 @@ class StopLinePlanner:
     # stop line without light: slow to SLOW_SPEED and hold it
     if v_cruise <= SLOW_SPEED:
       return None
-    if v_ego > SLOW_SPEED + 0.5:
-      a_req = (SLOW_SPEED ** 2 - v_ego ** 2) / (2. * max(dist, 1.))
-      if a_req > SLOW_START:
+    if v_ego > SLOW_SPEED + 0.3:
+      a_req = (SLOW_SPEED ** 2 - v_ego ** 2) / (2. * max(dist - SLOW_MARGIN, 1.))
+      if not self.slowing and a_req > SLOW_START:
         return None
+      self.slowing = True
       self.state = "slow"
-      return max(SLOW_GAIN * a_req, SLOW_MAX_DECEL), False
+      return max(a_req, SLOW_MAX_DECEL), False
+    if not self.slowing:
+      return None
     self.state = "hold"
     return min(0.5, max(-0.5, 0.5 * (SLOW_SPEED - v_ego))), False
 
