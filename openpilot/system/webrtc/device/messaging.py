@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 import capnp
@@ -9,6 +10,10 @@ from openpilot.cereal import messaging
 
 
 class CerealOutgoingMessageProxy:
+  # banrig: rate limit per service, JSON-encoding 100 Hz services starved selfdrive (commIssue with RiView)
+  MIN_DT = {'modelV2': 0.1, 'deviceState': 0.5, 'liveMapDataSP': 0.5, 'gpsLocationExternal': 0.5}
+  DEFAULT_MIN_DT = 0.05
+
   def __init__(self, services: list[str], enabled: bool = True, raw: bool = False):
     self.logger = logging.getLogger("webrtcd")
     self.services = list(services)
@@ -19,6 +24,7 @@ class CerealOutgoingMessageProxy:
       self.sm = messaging.SubMaster(self.services)
     self.channels = []
     self._enabled = enabled
+    self._last_sent = {}
 
   def add_channel(self, channel):
     self.channels.append(channel)
@@ -52,9 +58,13 @@ class CerealOutgoingMessageProxy:
 
     # this is blocking in async context...
     self.sm.update(0)
+    now = time.monotonic()
     for service, updated in self.sm.updated.items():
       if not updated:
         continue
+      if now - self._last_sent.get(service, 0.) < self.MIN_DT.get(service, self.DEFAULT_MIN_DT):
+        continue
+      self._last_sent[service] = now
       msg_dict = self.to_json(self.sm[service])
       mono_time, valid = self.sm.logMonoTime[service], self.sm.valid[service]
       outgoing_msg = {"type": service, "logMonoTime": mono_time, "valid": valid, "data": msg_dict}

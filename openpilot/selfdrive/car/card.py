@@ -24,6 +24,10 @@ from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_cap
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+try:
+  from openpilot.sunnypilot.banrig.dasmon import DasMonitor
+except Exception:
+  DasMonitor = None
 
 REPLAY = "REPLAY" in os.environ
 
@@ -84,6 +88,14 @@ class Car:
     self.last_actuators_output = structs.CarControl.Actuators()
 
     self.params = Params()
+
+    # banrig: log Tesla DAS traffic light / stop line signals from the CAN list card already has (logging only)
+    self._das_mon = None
+    try:
+      if DasMonitor is not None:
+        self._das_mon = DasMonitor()
+    except Exception:
+      self._das_mon = None
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
@@ -189,6 +201,12 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+
+    if self._das_mon is not None:
+      try:
+        self._das_mon.update(can_list)
+      except Exception:
+        self._das_mon = None
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
