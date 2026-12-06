@@ -114,6 +114,11 @@ class SpeedLimitAssist:
 
   @property
   def target_set_speed_confirmed(self) -> bool:
+    # banrig: with PCM long (Tesla) accept both 120 and 130 km/h for any speed limit, so a lower limit
+    # (village 50) does not need re-setting the cruise speed from 130 to 120 and SLA keeps control
+    if self.pcm_op_long:
+      speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
+      return bool(self.v_cruise_cluster_conv in [round(x * speed_conv) for x in PCM_LONG_REQUIRED_MAX_SET_SPEED[self.is_metric]])
     return bool(self.v_cruise_cluster_conv == self.target_set_speed_conv)
 
   @property
