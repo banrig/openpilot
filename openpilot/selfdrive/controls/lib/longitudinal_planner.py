@@ -26,6 +26,9 @@ A_CRUISE_MAX_BP = [0., 10., 20., 30.]
 A_CRUISE_MAX_VALS = [1.5, 1.3, 1.0, 0.8]
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+# banrig: let the model's speed in when its path ahead needs slowing (curve, roundabout, turn, end of road)
+E2E_CURVE_LAT_ACC = 2.0  # m/s^2 lateral accel the model path ahead would need at cruise speed
+E2E_CURVE_HOLD = 2.0  # s
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
@@ -50,6 +53,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = init_a
     self.output_a_target = init_a
     self.output_should_stop = False
+    self.e2e_curve_t = 0.0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -133,9 +137,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
-    # banrig: use the driving model's speed only when it wants to stop (e.g. red light, stop line), not as a
-    # general speed cap - on unlit rural roads it held ~53 km/h on a 90 road despite cruise / speed limit target
-    if output_should_stop_e2e:
+    # banrig: use the driving model's speed only when it wants to stop (e.g. red light, stop line) or its path
+    # ahead needs slowing (curve, roundabout, turn), not as a general speed cap - on unlit rural roads it held
+    # ~53 km/h on a straight 90 road despite cruise / speed limit target
+    if output_should_stop_e2e or self._e2e_curve_needed(sm['modelV2'], max(v_ego, v_cruise)):
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
@@ -143,6 +148,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+  def _e2e_curve_needed(self, md, v_check):
+    yaw = np.abs(np.array(md.orientationRate.z, dtype=float))
+    vx = np.array(md.velocity.x, dtype=float)
+    if len(yaw) and len(yaw) == len(vx):
+      lat_acc = float(np.max(yaw / np.maximum(vx, 1.0))) * v_check ** 2  # at the speed cruise would drive
+      if lat_acc > E2E_CURVE_LAT_ACC:
+        self.e2e_curve_t = E2E_CURVE_HOLD
+    self.e2e_curve_t = max(0.0, self.e2e_curve_t - self.dt)
+    return self.e2e_curve_t > 0.0
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
