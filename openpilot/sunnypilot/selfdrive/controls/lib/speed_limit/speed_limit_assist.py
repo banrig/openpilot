@@ -114,11 +114,12 @@ class SpeedLimitAssist:
 
   @property
   def target_set_speed_confirmed(self) -> bool:
-    # banrig: with PCM long (Tesla) accept both 120 and 130 km/h for any speed limit, so a lower limit
-    # (village 50) does not need re-setting the cruise speed from 130 to 120 and SLA keeps control
+    # banrig: with PCM long (Tesla) accept any set speed at or above 120 km/h (70 mph) for any speed limit, so
+    # overshooting with the scroll wheel (125, 130, ...) still confirms and a lower limit (village 50) does not
+    # need re-setting the cruise speed
     if self.pcm_op_long:
       speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
-      return bool(self.v_cruise_cluster_conv in [round(x * speed_conv) for x in PCM_LONG_REQUIRED_MAX_SET_SPEED[self.is_metric]])
+      return bool(self.v_cruise_cluster_conv >= round(PCM_LONG_REQUIRED_MAX_SET_SPEED[self.is_metric][0] * speed_conv))
     return bool(self.v_cruise_cluster_conv == self.target_set_speed_conv)
 
   @property
@@ -250,7 +251,8 @@ class SpeedLimitAssist:
       else:
         # ACTIVE
         if self.state == SpeedLimitAssistState.active:
-          if self.v_cruise_cluster_changed:
+          # banrig: moving the set speed within the confirmed range (>= 120 km/h) keeps SLA, below it cancels
+          if self.v_cruise_cluster_changed and not self.target_set_speed_confirmed:
             self.state = SpeedLimitAssistState.inactive
           elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
             self.state = SpeedLimitAssistState.preActive
@@ -260,7 +262,7 @@ class SpeedLimitAssist:
 
         # ADAPTING
         elif self.state == SpeedLimitAssistState.adapting:
-          if self.v_cruise_cluster_changed:
+          if self.v_cruise_cluster_changed and not self.target_set_speed_confirmed:
             self.state = SpeedLimitAssistState.inactive
           elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
             self.state = SpeedLimitAssistState.preActive
@@ -286,7 +288,9 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:
-          pass
+          # banrig: setting the speed back to >= 120 km/h re-activates SLA without restarting cruise
+          if self.v_cruise_cluster_changed and self.target_set_speed_confirmed:
+            self._update_confirmed_state()
 
     # DISABLED
     elif self.state == SpeedLimitAssistState.disabled:
