@@ -26,8 +26,10 @@ A_CRUISE_MAX_BP = [0., 10., 20., 30.]
 A_CRUISE_MAX_VALS = [1.5, 1.3, 1.0, 0.8]
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # banrig: let the model's speed in when its path ahead needs slowing (curve, roundabout, turn, end of road)
-E2E_CURVE_LAT_ACC = 2.0  # m/s^2 lateral accel the model path ahead would need at cruise speed
-E2E_CURVE_HOLD = 2.0  # s
+E2E_CURVE_LAT_ACC = 1.3  # m/s^2 lateral accel the model path ahead would need at cruise speed (was 2.0: braked too late)
+E2E_CURVE_HOLD = 3.0  # s
+E2E_CURVE_DECEL_GAIN = 1.35  # stronger model braking before curves / roundabouts
+E2E_CURVE_DECEL_MIN = -2.0  # m/s^2
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
@@ -132,7 +134,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # banrig: use the driving model's speed only when it wants to stop (e.g. red light, stop line) or its path
     # ahead needs slowing (curve, roundabout, turn), not as a general speed cap - on unlit rural roads it held
     # ~53 km/h on a straight 90 road despite cruise / speed limit target
-    if output_should_stop_e2e or self._e2e_curve_needed(sm['modelV2'], max(v_ego, v_cruise)):
+    e2e_curve = self._e2e_curve_needed(sm['modelV2'], max(v_ego, v_cruise))
+    if output_should_stop_e2e or e2e_curve:
+      if e2e_curve and output_a_target_e2e < 0.0:
+        output_a_target_e2e = max(output_a_target_e2e * E2E_CURVE_DECEL_GAIN, min(output_a_target_e2e, E2E_CURVE_DECEL_MIN))
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
