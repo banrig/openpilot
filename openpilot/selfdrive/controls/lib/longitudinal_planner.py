@@ -121,8 +121,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    # banrig: use the driving model's speed only when it wants to stop (e.g. red light, stop line), not as a
+    # general speed cap - on unlit rural roads it held ~53 km/h on a 90 road despite cruise / speed limit target
+    if output_should_stop_e2e:
+      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
