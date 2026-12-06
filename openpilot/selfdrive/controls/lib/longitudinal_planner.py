@@ -20,13 +20,16 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
-A_CRUISE_MIN = -0.5
+A_CRUISE_MIN = -1.3  # banrig: was -0.5, too weak to slow from 90 to 50 before a village (needs ~1.1 m/s^2 over 200 m)
+# banrig: comfortable cruise acceleration, without the e2e cap the cruise law used ACCEL_MAX (2.0 m/s^2)
+A_CRUISE_MAX_BP = [0., 10., 20., 30.]
+A_CRUISE_MAX_VALS = [1.5, 1.3, 1.0, 0.8]
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
   target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
-  target_accel = np.clip(target_accel, A_CRUISE_MIN, ACCEL_MAX)
+  target_accel = np.clip(target_accel, A_CRUISE_MIN, min(ACCEL_MAX, float(np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS))))
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
