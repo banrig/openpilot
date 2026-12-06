@@ -23,7 +23,7 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -1.3  # banrig: was -0.5, too weak to slow from 90 to 50 before a village (needs ~1.1 m/s^2 over 200 m)
 # banrig: comfortable cruise acceleration, without the e2e cap the cruise law used ACCEL_MAX (2.0 m/s^2)
 A_CRUISE_MAX_BP = [0., 10., 20., 30.]
-A_CRUISE_MAX_VALS = [1.5, 1.3, 1.0, 0.8]
+A_CRUISE_MAX_VALS = [1.1, 1.0, 0.75, 0.6]  # banrig: gentler (was 1.5/1.3/1.0/0.8, felt too brisk)
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # banrig: let the model's speed in when its path ahead needs slowing (curve, roundabout, turn, end of road)
