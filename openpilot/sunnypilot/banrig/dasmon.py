@@ -12,6 +12,7 @@ import time
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.banrig.stopline import write_share, SHARE_MIN_DT
+from openpilot.sunnypilot.banrig.tap120 import TapDetector
 
 DAS_ROAD = 0x25D      # 605
 DAS_STATUS2 = 0x389   # 905
@@ -24,6 +25,7 @@ ACC_REPORT_NAMES = {0: "NONE", 1: "CIPV", 6: "STOP_SIGN", 7: "TRAFFIC_LIGHT", 23
 NAV_IDS = {0x238: "UI_driverAssistMapData", 0x3C8: "UI_driverAssistMapData_S"}   # 568, 968 (vehicle bus 1)
 NAV_BUSES = (1, 129)
 NAV_MIN_DT = 1.0
+UI_STATUS2 = 0x3DF     # 991, vehicle bus: UI_activeTouchPoints in byte 3 (three-finger tap -> tap120)
 
 
 def decode_das_road(dat: bytes):
@@ -57,6 +59,7 @@ class DasMonitor:
     self.nav_last = {}                 # address -> (payload, monotonic time of last log)
     self.share_last = 0.
     self.road_seen = False
+    self.tap = TapDetector()
 
   def _nav(self, address, dat):
     prev = self.nav_last.get(address)
@@ -69,7 +72,9 @@ class DasMonitor:
   def update(self, can_list):
     for _, frames in can_list:
       for address, dat, src in frames:
-        if address in NAV_IDS and src in NAV_BUSES:
+        if address == UI_STATUS2 and src in NAV_BUSES and len(dat) > 3:
+          self.tap.update(dat[3])
+        elif address in NAV_IDS and src in NAV_BUSES:
           self._nav(address, dat)
         elif address == DAS_ROAD and len(dat) == 6 and src in DAS_BUSES:
           self.color, self.stop = decode_das_road(dat)
