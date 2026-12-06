@@ -1,0 +1,139 @@
+"""
+banrig: brake for the stop line / traffic light the Tesla autopilot ECU reports on CAN 0x25D (DAS_road).
+
+card (DasMonitor) writes the latest DAS_road values to a small file in /dev/shm, the longitudinal planner reads it
+and adds one more accel candidate (the planner takes the minimum of all candidates, so this can only slow down):
+
+  * stop line without a traffic light (stop sign, give way, turn): slow smoothly to SLOW_SPEED at the line, hold it
+    there until the driver presses gas or the line is passed. Never stops.
+  * red / yellow light (only with RED_STOP_ENABLED): stop smoothly before the line. Only if it can be done with <= RED_COMMIT_DECEL when the light
+    is first seen (a late yellow is driven through, like a driver would). Released by green or gas.
+  * steady green light: nothing.
+Gas pressed cancels it for the current line.
+"""
+import os
+import time
+
+SHARE_PATH = "/dev/shm/banrig_das" if os.path.isdir("/dev/shm") else "/tmp/banrig_das"
+SHARE_MIN_DT = 0.1        # s, write rate limit in card
+SHARE_MAX_AGE = 1.0       # s, older data is ignored by the planner
+
+NO_LINE = 127.0           # m, DAS_stopLineDist 127.5 = nothing ahead
+NONE, RED, GREEN, YELLOW = 0, 1, 2, 3
+
+SLOW_SPEED = 25. / 3.6    # m/s at a stop line without light
+SLOW_GAIN = 1.2           # brake a bit more than the exact kinematic need, so the speed is reached before the line
+SLOW_START = -0.3         # m/s^2, start slowing when the needed decel is stronger than this
+SLOW_MAX_DECEL = -1.2     # m/s^2
+
+STOP_MARGIN = 2.0         # m, stop this much before the reported line
+STOP_GAIN = 1.1
+RED_COMMIT_DECEL = -2.0   # m/s^2, red/yellow first seen needing more than this -> drive through
+RED_MAX_DECEL = -2.2      # m/s^2
+# red/yellow stop is off: in the first logs (night) DAS reported red/yellow at 3 lights the driver drove through
+# (probably flashing yellow), so the colour is not trusted yet - every stop line is handled as "slow to 25 km/h"
+RED_STOP_ENABLED = False
+GREEN_RELEASE_T = 0.5     # s of steady green to release a stop
+LINE_LOST_T = 1.0         # s without line -> next line is a new episode
+
+
+def write_share(color, stop_m):
+  tmp = SHARE_PATH + ".tmp"
+  with open(tmp, "w") as f:
+    f.write(f"{time.monotonic():.3f} {int(color)} {float(stop_m):.1f}")
+  os.replace(tmp, SHARE_PATH)
+
+
+def read_share():
+  try:
+    with open(SHARE_PATH) as f:
+      t, color, stop_m = f.read().split()
+    if time.monotonic() - float(t) > SHARE_MAX_AGE:
+      return None
+    return int(color), float(stop_m)
+  except Exception:
+    return None
+
+
+class StopLinePlanner:
+  def __init__(self, dt):
+    self.dt = dt
+    self.reset_episode()
+    self.no_line_t = 0.
+    self.last_dist = NO_LINE
+    self.state = "none"
+
+  def reset_episode(self):
+    self.overridden = False
+    self.light_seen = False
+    self.red = False           # committed to stop for red / yellow
+    self.red_skipped = False   # red / yellow seen too late, driving through
+    self.green_t = 0.
+
+  def update(self, das, v_ego, v_cruise, gas_pressed, engaged):
+    """returns (accel, should_stop) or None"""
+    self.state = "none"
+    if das is None or not engaged:
+      self.reset_episode()
+      return None
+    color, dist = das
+
+    # episode bookkeeping
+    if dist >= NO_LINE:
+      self.no_line_t += self.dt
+      if self.no_line_t > LINE_LOST_T:
+        self.reset_episode()
+      self.last_dist = dist
+      return None
+    if self.no_line_t > LINE_LOST_T or dist > self.last_dist + 15.:
+      self.reset_episode()
+    self.no_line_t = 0.
+    self.last_dist = dist
+
+    if gas_pressed:
+      self.overridden = True
+    if self.overridden:
+      self.state = "override"
+      return None
+
+    d_eff = max(dist - STOP_MARGIN, 0.1)
+    a_stop = -v_ego ** 2 / (2. * d_eff)
+
+    # light state, latched against the colour flicker DAS reports
+    if color != NONE:
+      self.light_seen = True
+    if color == GREEN:
+      self.green_t += self.dt
+      if self.green_t >= GREEN_RELEASE_T:
+        self.red = self.red_skipped = False
+    elif color != NONE:            # red, yellow, 4 (red+yellow?)
+      self.green_t = 0.
+      if RED_STOP_ENABLED and not self.red and not self.red_skipped:
+        if a_stop >= RED_COMMIT_DECEL:
+          self.red = True
+        else:
+          self.red_skipped = True
+
+    if self.red:
+      self.state = "red"
+      if v_ego < 0.5 and d_eff < 3.:
+        return -0.5, True
+      if d_eff > 3. and v_ego < 2.:          # stopped short: creep on to the line
+        return min(0.3, 0.5 * (2. - v_ego)), False
+      return max(STOP_GAIN * a_stop, RED_MAX_DECEL), False
+
+    if self.light_seen and (RED_STOP_ENABLED or self.green_t >= GREEN_RELEASE_T):
+      return None                            # steady green (or light handled above): leave it to the model / driver
+
+    # stop line without light: slow to SLOW_SPEED and hold it
+    if v_cruise <= SLOW_SPEED:
+      return None
+    if v_ego > SLOW_SPEED + 0.5:
+      a_req = (SLOW_SPEED ** 2 - v_ego ** 2) / (2. * max(dist, 1.))
+      if a_req > SLOW_START:
+        return None
+      self.state = "slow"
+      return max(SLOW_GAIN * a_req, SLOW_MAX_DECEL), False
+    self.state = "hold"
+    return min(0.5, max(-0.5, 0.5 * (SLOW_SPEED - v_ego))), False
+
