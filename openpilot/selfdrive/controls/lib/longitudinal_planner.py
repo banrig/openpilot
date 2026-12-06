@@ -17,6 +17,7 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.sunnypilot.banrig.stopline import StopLinePlanner, read_share
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -56,6 +57,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_a_target = init_a
     self.output_should_stop = False
     self.e2e_curve_t = 0.0
+    self.stop_line = StopLinePlanner(dt)  # banrig: Tesla DAS stop line / traffic light
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -147,6 +149,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       if e2e_curve and output_a_target_e2e < 0.0:
         output_a_target_e2e = max(output_a_target_e2e * E2E_CURVE_DECEL_GAIN, min(output_a_target_e2e, E2E_CURVE_DECEL_MIN))
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+
+    # banrig: stop line / traffic light reported by the Tesla autopilot ECU (CAN 0x25D)
+    if self.CP.openpilotLongitudinalControl:
+      try:
+        sl = self.stop_line.update(read_share(), v_ego, v_cruise, sm['carState'].gasPressed, not reset_state)
+      except Exception:
+        sl = None
+      if sl is not None:
+        candidates.append((sl[0], LongitudinalPlanSource.e2e, sl[1]))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
