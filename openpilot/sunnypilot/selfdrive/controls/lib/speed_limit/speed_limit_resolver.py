@@ -12,9 +12,11 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_memory import SpeedLimitSignMemory, ANTICIPATE_DIST
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -74,6 +76,17 @@ class SpeedLimitResolver:
     self.speed_limit_final_last = 0.
     self.speed_limit_offset = 0.
 
+    # banrig: anticipate lower map limit ahead even with car_state_priority (brake ~200 m before the sign)
+    self._antic_limit = 0.
+    self._antic_remaining = 0.
+    self._antic_sign = None
+    try:
+      self._sign_mem = SpeedLimitSignMemory()
+      cloudlog.warning(f"banrig sign memory: {len(self._sign_mem.signs)} signs, {self._sign_mem.path}")
+    except Exception:
+      cloudlog.exception("banrig sign memory init failed")
+      self._sign_mem = None
+
   def update_speed_limit_states(self) -> None:
     self.speed_limit_final = self.speed_limit + self.speed_limit_offset
 
@@ -123,7 +136,8 @@ class SpeedLimitResolver:
     gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    gps_fix_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
+    # banrig: unixTimestampMillis is wall-clock time, compare with time.time() (monotonic made distance huge -> never anticipated)
+    gps_fix_age = time.time() - gps_data.unixTimestampMillis * 1e-3
     if gps_fix_age > LIMIT_MAX_MAP_DATA_AGE:
       return
 
@@ -136,7 +150,7 @@ class SpeedLimitResolver:
     gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
+    distance_since_fix = self.v_ego * min(max(time.time() - gps_data.unixTimestampMillis * 1e-3, 0.), 2.)
     distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
 
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
@@ -147,7 +161,7 @@ class SpeedLimitResolver:
       adapt_time = (next_speed_limit - self.v_ego) / LIMIT_ADAPT_ACC
       adapt_distance = self.v_ego * adapt_time + 0.5 * LIMIT_ADAPT_ACC * adapt_time ** 2
 
-      if distance_to_speed_limit_ahead <= adapt_distance:
+      if distance_to_speed_limit_ahead <= max(adapt_distance, ANTICIPATE_DIST):
         self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
         self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
 
@@ -167,6 +181,63 @@ class SpeedLimitResolver:
 
     return SpeedLimitSource.none
 
+  def _anticipate_map_limit(self, source, speed_limit: float, distance: float, sm: messaging.SubMaster):
+    """banrig: with car_state_priority, start slowing down ANTICIPATE_DIST m before a lower limit ahead,
+    taken from the map or from signs remembered on earlier drives (learned where the car reported a lower limit).
+    Hold the anticipated limit up to ANTIC_HOLD m past the expected sign until the car reports it."""
+    ANTIC_HOLD = 120.  # m
+    car_limit = self.limit_solutions[SpeedLimitSource.car]
+    gps = sm[self._gps_location_service]
+    gps_ok = SpeedLimitSignMemory.gps_ok(gps)
+
+    if self._sign_mem is not None:
+      self._sign_mem.learn(car_limit, self.v_ego, gps, gps_ok)
+
+    if Policy(self.policy) != Policy.car_state_priority or source != SpeedLimitSource.car:
+      self._antic_limit, self._antic_remaining, self._antic_sign = 0., 0., None
+      return speed_limit, distance, source
+
+    map_limit = self.limit_solutions[SpeedLimitSource.map]
+    map_dist = self.distance_solutions[SpeedLimitSource.map]
+
+    cand_limit, cand_dist, cand_sign = 0., 0., None
+    if map_dist > 0. and 0. < map_limit < car_limit - 1.:
+      cand_limit, cand_dist = map_limit, map_dist
+    if self._sign_mem is not None and gps_ok:
+      mem_limit, mem_dist, mem_sign = self._sign_mem.lookup(gps.latitude, gps.longitude, gps.bearingDeg, car_limit, self.v_ego)
+      if mem_limit > 0. and (cand_limit <= 0. or mem_dist < cand_dist):
+        cand_limit, cand_dist, cand_sign = mem_limit, mem_dist, mem_sign
+
+    # banrig: anticipate only a village entry (car limit >= 65 km/h down to <= 55 km/h),
+    # never lower limits inside a village (e.g. a 30 zone)
+    if not (car_limit >= 65. / 3.6 and 0. < cand_limit <= 55. / 3.6):
+      cand_limit, cand_dist, cand_sign = 0., 0., None
+
+    if cand_limit > 0.:
+      if abs(cand_limit - self._antic_limit) > 0.1:
+        cloudlog.warning(f"banrig anticipate: limit {cand_limit * 3.6:.0f} km/h in {cand_dist:.0f} m, "
+                         f"from {'memory' if cand_sign is not None else 'map'}, car {car_limit * 3.6:.0f}")
+      self._antic_limit = cand_limit
+      self._antic_remaining = cand_dist + ANTIC_HOLD
+      self._antic_sign = cand_sign
+    else:
+      self._antic_remaining = max(0., self._antic_remaining - self.v_ego * DT_MDL)
+
+    # car confirmed the lower limit: done
+    if self._antic_limit > 0. and car_limit <= self._antic_limit + 0.5:
+      self._antic_limit, self._antic_remaining, self._antic_sign = 0., 0., None
+      return speed_limit, distance, source
+
+    # hold used up without confirmation: forget a remembered sign we clearly drove past
+    if self._antic_limit <= 0. or self._antic_remaining <= 0.:
+      if self._antic_sign is not None and self._sign_mem is not None and gps_ok and \
+         SpeedLimitSignMemory.passed(self._antic_sign, gps.latitude, gps.longitude, gps.bearingDeg):
+        self._sign_mem.forget(self._antic_sign)
+      self._antic_limit, self._antic_remaining, self._antic_sign = 0., 0., None
+      return speed_limit, distance, source
+
+    return self._antic_limit, max(0., self._antic_remaining - ANTIC_HOLD), SpeedLimitSource.map
+
   def _resolve_limit_sources(self, sm: messaging.SubMaster) -> tuple[float, float, custom.LongitudinalPlanSP.SpeedLimit.Source]:
     """Get limit solutions from each data source"""
     self._get_from_car_state(sm)
@@ -175,6 +246,12 @@ class SpeedLimitResolver:
     source = self._get_source_solution_according_to_policy()
     speed_limit = self.limit_solutions[source] if source else 0.
     distance = self.distance_solutions[source] if source else 0.
+
+    try:
+      speed_limit, distance, source = self._anticipate_map_limit(source, speed_limit, distance, sm)
+    except Exception:
+      cloudlog.exception("banrig anticipate failed")
+      self._antic_limit, self._antic_remaining, self._antic_sign = 0., 0., None
 
     return speed_limit, distance, source
 
