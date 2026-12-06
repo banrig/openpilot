@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import uuid
 import logging
 import signal
@@ -244,7 +245,20 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     return _json_response({"error": "unsupported media type"}, status=415)
 
   stream_dict = state.streams
-  body = StreamRequestBody(**json.loads(raw_body))
+  # banrig: RiView compat - ignore unknown keys, enabled defaults to True, map renamed services, drop unknown ones
+  from openpilot.cereal.services import SERVICE_LIST
+  legacy = {"extrinsicsCalibration": "liveCalibration", "narrowRoadCameraState": "roadCameraState", "vehicleParameters": "liveParameters"}
+  known_keys = ("sdp", "cameras", "enabled", "bridge_services_in", "bridge_services_out", "raw")
+  req = {k: v for k, v in json.loads(raw_body).items() if k in known_keys}
+  req.setdefault("enabled", True)
+  body = StreamRequestBody(**req)
+  outs = []
+  for s in body.bridge_services_out:
+    s2 = s if s in SERVICE_LIST else legacy.get(s)
+    if s2 in SERVICE_LIST and s2 not in outs:
+      outs.append(s2)
+  body.bridge_services_out = outs
+  body.bridge_services_in = [s for s in body.bridge_services_in if s in SERVICE_LIST]
 
   async with state.stream_lock:
     # don't remove existing connection on prewarm request
@@ -431,6 +445,11 @@ def prewarm_stream_session_imports() -> None:
 
 
 def webrtcd_thread(host: str, port: int):
+  # banrig: lowest CPU priority so streaming can never starve driving processes
+  try:
+    os.nice(19)
+  except Exception:
+    pass
   logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler()])
   prewarm_start = time.monotonic()
   prewarm_stream_session_imports()
