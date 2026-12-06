@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-banrig: Tesla DAS monitor - logging only, controls nothing.
+banrig: Tesla DAS monitor - logs DAS signals and hands the stop line / light to the planner (stopline.py).
 
 Logs changes of the Tesla autopilot ECU's view of traffic lights / stop lines
 (CAN 0x25D DAS_road: DAS_trafficLightColor, DAS_stopLineDist) and of its ACC target type
@@ -11,6 +11,7 @@ Runs inside card on the CAN batch card already has.
 import time
 
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.banrig.stopline import write_share, SHARE_MIN_DT
 
 DAS_ROAD = 0x25D      # 605
 DAS_STATUS2 = 0x389   # 905
@@ -54,6 +55,8 @@ class DasMonitor:
     self.last_key = None
     self.last_log = 0.
     self.nav_last = {}                 # address -> (payload, monotonic time of last log)
+    self.share_last = 0.
+    self.road_seen = False
 
   def _nav(self, address, dat):
     prev = self.nav_last.get(address)
@@ -70,6 +73,7 @@ class DasMonitor:
           self._nav(address, dat)
         elif address == DAS_ROAD and len(dat) == 6 and src in DAS_BUSES:
           self.color, self.stop = decode_das_road(dat)
+          self.road_seen = True
         elif address == DAS_STATUS2 and len(dat) == 8 and src in DAS_BUSES:
           self.report, self.lcw = decode_das_status2(dat)
         elif address == DAS_STATUS and len(dat) == 8 and src in DAS_BUSES:
@@ -77,10 +81,18 @@ class DasMonitor:
         elif address == DAS_CONTROL and len(dat) == 8 and src == 2:
           self.ctrl = decode_das_control(dat)
 
+    now = time.monotonic()
+    if self.road_seen and now - self.share_last >= SHARE_MIN_DT:
+      # hand the stop line / light to the longitudinal planner (banrig stopline)
+      try:
+        write_share(self.color, self.stop)
+      except Exception:
+        pass
+      self.share_last = now
+
     stop_bucket = self.stop if self.stop >= 127. else round(self.stop / 5.) * 5
     urgent = (self.status[3], self.status[4], self.ctrl[0], self.lcw)
     key = (self.color, stop_bucket, self.report) + self.status + self.ctrl + (self.lcw,)
-    now = time.monotonic()
     urgent_changed = self.last_key is None or urgent != (self.last_key[6], self.last_key[7], self.last_key[9], self.last_key[11])
     if key != self.last_key and (urgent_changed or now - self.last_log > 0.2):
       ap, bsl, bsr, fcw, scw, ldw = self.status
