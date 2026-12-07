@@ -6,7 +6,7 @@ and adds one more accel candidate (the planner takes the minimum of all candidat
 
   * stop line without a traffic light (stop sign, give way, turn): slow smoothly to SLOW_SPEED SLOW_MARGIN before the line, hold it
     there until the driver presses gas or the line is passed. Never stops.
-  * red / yellow light (only with RED_STOP_ENABLED): stop smoothly before the line. Only if it can be done with <= RED_COMMIT_DECEL when the light
+  * steady red light (RED_STEADY_T, see below): stop smoothly before the line. Only if it can be done with <= RED_COMMIT_DECEL when the light
     is first seen (a late yellow is driven through, like a driver would). Released by green or gas.
   * steady green light: nothing.
 Gas pressed cancels it for the current line.
@@ -32,9 +32,11 @@ STOP_MARGIN = 2.0         # m, stop this much before the reported line
 STOP_GAIN = 1.1
 RED_COMMIT_DECEL = -2.0   # m/s^2, red/yellow first seen needing more than this -> drive through
 RED_MAX_DECEL = -2.2      # m/s^2
-# red/yellow stop is off: in the first logs (night) DAS reported red/yellow at 3 lights the driver drove through
-# (probably flashing yellow), so the colour is not trusted yet - every stop line is handled as "slow to 25 km/h"
-RED_STOP_ENABLED = False
+# red stop: only a steady red starts a stop. At night (flashing yellow) DAS reported red only in short bursts
+# (<= 1.0 s, routes 00000010 / 00000013) and yellow up to 6.5 s, in daylight a real red was steady for 6-64 s
+# (route 00000014). Yellow never starts a stop (the red that follows does, if it can be done comfortably).
+RED_STOP_ENABLED = True
+RED_STEADY_T = 2.0        # s of uninterrupted red before a stop is started
 GREEN_RELEASE_T = 0.5     # s of steady green to release a stop
 LINE_LOST_T = 1.0         # s without line -> next line is a new episode
 
@@ -71,6 +73,7 @@ class StopLinePlanner:
     self.red = False           # committed to stop for red / yellow
     self.red_skipped = False   # red / yellow seen too late, driving through
     self.green_t = 0.
+    self.red_t = 0.
     self.slowing = False
 
   def update(self, das, v_ego, v_cruise, gas_pressed, engaged):
@@ -109,13 +112,14 @@ class StopLinePlanner:
       self.green_t += self.dt
       if self.green_t >= GREEN_RELEASE_T:
         self.red = self.red_skipped = False
-    elif color != NONE:            # red, yellow, 4 (red+yellow?)
+    elif color != NONE:            # red, yellow, 4 (red+yellow)
       self.green_t = 0.
-      if RED_STOP_ENABLED and not self.red and not self.red_skipped:
-        if a_stop >= RED_COMMIT_DECEL:
-          self.red = True
-        else:
-          self.red_skipped = True
+    self.red_t = self.red_t + self.dt if color == RED else 0.
+    if RED_STOP_ENABLED and self.red_t >= RED_STEADY_T and not self.red and not self.red_skipped:
+      if a_stop >= RED_COMMIT_DECEL:
+        self.red = True
+      else:
+        self.red_skipped = True    # too late for a comfortable stop: leave it to the model / driver
 
     if self.red:
       self.state = "red"
@@ -125,8 +129,8 @@ class StopLinePlanner:
         return min(0.3, 0.5 * (2. - v_ego)), False
       return max(STOP_GAIN * a_stop, RED_MAX_DECEL), False
 
-    if self.light_seen and (RED_STOP_ENABLED or self.green_t >= GREEN_RELEASE_T):
-      return None                            # steady green (or light handled above): leave it to the model / driver
+    if self.light_seen and self.green_t >= GREEN_RELEASE_T:
+      return None                            # steady green: leave it to the model / driver
 
     # stop line without light: slow to SLOW_SPEED and hold it
     if v_cruise <= SLOW_SPEED:
