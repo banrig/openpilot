@@ -41,6 +41,8 @@ MAX_ALONG = 14.           # m before / after a trail point (points every 20 m)
 MAX_HEADING = 35.         # deg
 LOST_T = 2.0              # s without a match -> release
 CELL = 0.002              # deg grid
+SIG_AHEAD = 150.          # m: a DAS light is believed only with an OSM traffic signal this far ahead
+SIG_SIDE = 40.            # m
 R_EARTH = 6371000.
 
 
@@ -62,6 +64,8 @@ class MapPoi:
       self.kind = d["kind"][order]
       self.tid = d["tid"][order]
       self.keys = _key(self.lat, self.lon)
+      self.sig_lat = d["sig_lat"].astype(np.float64)
+      self.sig_lon = d["sig_lon"].astype(np.float64)
       self.ok = True
     except Exception:
       pass
@@ -71,6 +75,7 @@ class MapPoi:
     self.reset()
     self.fix_t = None
     self.fix = None
+    self.pos = None        # (lat, lon, bearing) of the last good GPS update
 
   def reset(self):
     self.target = None     # (tid, kind)
@@ -121,6 +126,22 @@ class MapPoi:
         out[t] = (int(self.kind[j]), dd)
     return out
 
+  def signals_ahead(self, now=None, ahead=SIG_AHEAD, side=SIG_SIDE):
+    """True / False: OSM traffic signal ahead of the car within `ahead` m; None: unknown (no map / no recent GPS)"""
+    now = time.monotonic() if now is None else now
+    if not self.ok or self.pos is None or now - self.pos[3] > 2.0:
+      return None
+    lat, lon, b, _ = self.pos
+    m = (np.abs(self.sig_lat - lat) < 0.003) & (np.abs(self.sig_lon - lon) < 0.004)
+    if not m.any():
+      return False
+    dn = np.radians(self.sig_lat[m] - lat) * R_EARTH
+    de = np.radians(self.sig_lon[m] - lon) * R_EARTH * math.cos(math.radians(lat))
+    br = math.radians(b)
+    along = dn * math.cos(br) + de * math.sin(br)
+    cross = -dn * math.sin(br) + de * math.cos(br)
+    return bool(np.any((along > -20.) & (along < ahead) & (np.abs(cross) < side)))
+
   def update(self, gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now=None):
     """returns (accel, False) or None"""
     out = self._update(gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now)
@@ -150,6 +171,7 @@ class MapPoi:
       if not gps_ok or not gps.hasFix or gps.horizontalAccuracy > MAX_GPS_ACC or v_ego < MIN_SPEED:
         return self._hold_or_none(v_ego)
       lat, lon, b = self._position(gps, v_ego, now)
+      self.pos = (lat, lon, b, now)
       found = self.match(lat, lon, b)
     except Exception:
       return None

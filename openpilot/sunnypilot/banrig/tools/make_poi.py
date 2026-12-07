@@ -1,6 +1,7 @@
 """
 Build banrig map points (roundabout entries, T-junction road ends, stop signs) from an OSM .pbf.
 Output: npz with "trail" points leading to each target: lat, lon, brg (travel direction, deg), dist (m to target), kind, tid.
+sig_lat/sig_lon: traffic signals (also signal-controlled crossings)
 kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign
 usage: python3 make_poi.py in.osm.pbf out.npz
 """
@@ -38,10 +39,14 @@ class H(osmium.SimpleHandler):
     super().__init__()
     self.ways = []      # (nodes, coords, oneway, rb, hw)
     self.stops = {}     # node id -> direction tag
+    self.signals = []   # (lat, lon) of highway=traffic_signals
     self.loc = {}
 
   def node(self, n):
-    if n.tags.get("highway") == "stop":
+    hw = n.tags.get("highway")
+    if hw == "traffic_signals" or n.tags.get("crossing") == "traffic_signals":
+      self.signals.append((n.location.lat, n.location.lon))
+    if hw == "stop":
       self.stops[n.id] = n.tags.get("direction", "")
 
   def way(self, w):
@@ -64,7 +69,7 @@ class H(osmium.SimpleHandler):
 def main(src, dst):
   h = H()
   h.apply_file(src, locations=True, idx="flex_mem")
-  print("ways", len(h.ways), "stops", len(h.stops), flush=True)
+  print("ways", len(h.ways), "stops", len(h.stops), "signals", len(h.signals), flush=True)
   ways = h.ways
   loc = {}
   inc = {}   # node -> list of (way idx, pos)
@@ -222,6 +227,7 @@ def main(src, dst):
   print("points", len(a), flush=True)
   np.savez_compressed(dst, lat=a[:, 0].astype(np.float32), lon=a[:, 1].astype(np.float32), brg=a[:, 2].astype(np.int16),
                       dist=a[:, 3].astype(np.uint16), kind=a[:, 4].astype(np.uint8), tid=a[:, 5].astype(np.int32),
+                      sig_lat=np.array([x[0] for x in h.signals], np.float32), sig_lon=np.array([x[1] for x in h.signals], np.float32),
                       tlat=np.array([loc[t[1]][0] for t in targets], np.float64), tlon=np.array([loc[t[1]][1] for t in targets], np.float64))
 
 
