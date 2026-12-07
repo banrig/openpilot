@@ -157,7 +157,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # banrig: stop line / traffic light reported by the Tesla autopilot ECU (CAN 0x25D)
     if self.CP.openpilotLongitudinalControl:
       try:
-        sl = self.stop_line.update(read_share(), v_ego, v_cruise, sm['carState'].gasPressed, not reset_state)
+        sl = self.stop_line.update(read_share(), v_ego, v_cruise, sm['carState'].gasPressed, not reset_state,
+                                   self.map_poi.signals_ahead())
       except Exception:
         sl = None
       if sl is not None:

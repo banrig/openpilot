@@ -10,6 +10,7 @@ and adds one more accel candidate (the planner takes the minimum of all candidat
     is first seen (a late yellow is driven through, like a driver would). Released by green or gas.
   * steady green light: nothing.
 Gas pressed cancels it for the current line.
+  * red / yellow with no traffic signal on the map ahead (map_poi): flashing beacon at a pedestrian crossing -> nothing.
 """
 import os
 import time
@@ -38,7 +39,10 @@ RED_MAX_DECEL = -2.2      # m/s^2
 RED_STOP_ENABLED = True
 RED_STEADY_T = 2.0        # s of uninterrupted red before a stop is started
 GREEN_RELEASE_T = 0.5     # s of steady green to release a stop
-LINE_LOST_T = 1.0         # s without line -> next line is a new episode
+LINE_LOST_T = 1.0         # s without line -> next line is a new episode; shorter dropouts are bridged by dead reckoning
+LINE_CONFIRM_T = 0.5      # s the line must be reported before slowing starts (0.2 s bursts 110-125 m ahead, route 18)
+JUMP_M = 8.               # m: a reported distance this far off the dead-reckoned one ...
+JUMP_T = 0.5              # s: ... is ignored unless it persists (DAS 48 -> 20 -> 39 m at a stop line, route 18)
 
 
 def write_share(color, stop_m):
@@ -63,8 +67,6 @@ class StopLinePlanner:
   def __init__(self, dt):
     self.dt = dt
     self.reset_episode()
-    self.no_line_t = 0.
-    self.last_dist = NO_LINE
     self.state = "none"
 
   def reset_episode(self):
@@ -75,31 +77,67 @@ class StopLinePlanner:
     self.green_t = 0.
     self.red_t = 0.
     self.slowing = False
+    self.beacon = False        # light reported without a traffic signal on the map (flashing crossing beacon)
+    self.plain_t = 0.          # s the line was reported without any light (stop / give way line)
+    self.d_est = None          # m to the line, dead-reckoned between DAS reports
+    self.line_t = 0.           # s the line was reported in this episode
+    self.no_line_t = 0.
+    self.jump_t = 0.
 
-  def update(self, das, v_ego, v_cruise, gas_pressed, engaged):
-    """returns (accel, should_stop) or None"""
+  def _track(self, dist, v_ego):
+    """distance to the line, robust to DAS dropouts (flashing) and jumps. None: no line episode."""
+    pred = None if self.d_est is None else self.d_est - v_ego * self.dt
+    if dist >= NO_LINE:
+      self.no_line_t += self.dt
+      if self.no_line_t > LINE_LOST_T or pred is None or pred < -5.:
+        self.reset_episode()
+        return None
+      self.d_est = pred
+      return pred
+    self.no_line_t = 0.
+    self.line_t += self.dt
+    if pred is not None and abs(dist - pred) > JUMP_M:
+      self.jump_t += self.dt
+      if self.jump_t < JUMP_T:
+        self.d_est = pred
+        return pred
+      if dist > pred + 15.:      # a new line further away
+        self.reset_episode()
+        self.line_t = self.dt
+    self.jump_t = 0.
+    self.d_est = dist
+    return dist
+
+  def update(self, das, v_ego, v_cruise, gas_pressed, engaged, signals_ahead=None):
+    """returns (accel, should_stop) or None. signals_ahead: OSM traffic signal ahead (True/False), None = unknown"""
     self.state = "none"
     if das is None or not engaged:
       self.reset_episode()
       return None
-    color, dist = das
-
-    # episode bookkeeping
-    if dist >= NO_LINE:
-      self.no_line_t += self.dt
-      if self.no_line_t > LINE_LOST_T:
-        self.reset_episode()
-      self.last_dist = dist
+    color, raw_dist = das
+    dist = self._track(raw_dist, v_ego)
+    if dist is None:
       return None
-    if self.no_line_t > LINE_LOST_T or dist > self.last_dist + 15.:
-      self.reset_episode()
-    self.no_line_t = 0.
-    self.last_dist = dist
+    if raw_dist >= NO_LINE:
+      color = NONE               # dropout: keep going on the estimate, no new light information
 
     if gas_pressed:
       self.overridden = True
     if self.overridden:
       self.state = "override"
+      return None
+
+    # red / yellow where the map has no traffic signal: flashing beacon at a crossing (or a misread) -> leave it
+    # to the model. Sered / Dolna Streda, route 00000018: blinking yellow / 0.2 s red bursts, braked on every blink.
+    if raw_dist < NO_LINE and color == NONE and not self.light_seen:
+      self.plain_t += self.dt
+    if color != NONE and color != GREEN and signals_ahead is False:
+      if self.plain_t >= LINE_CONFIRM_T:
+        color = NONE             # a confirmed stop line (stop sign): keep slowing for it, ignore the "light"
+      else:
+        self.beacon = True
+    if self.beacon:
+      self.state = "beacon"
       return None
 
     d_eff = max(dist - STOP_MARGIN, 0.1)
@@ -114,7 +152,10 @@ class StopLinePlanner:
         self.red = self.red_skipped = False
     elif color != NONE:            # red, yellow, 4 (red+yellow)
       self.green_t = 0.
-    self.red_t = self.red_t + self.dt if color == RED else 0.
+    if color == RED:
+      self.red_t += self.dt
+    elif raw_dist < NO_LINE:
+      self.red_t = 0.
     if RED_STOP_ENABLED and self.red_t >= RED_STEADY_T and not self.red and not self.red_skipped:
       if a_stop >= RED_COMMIT_DECEL:
         self.red = True
@@ -137,7 +178,7 @@ class StopLinePlanner:
       return None
     if v_ego > SLOW_SPEED + 0.3:
       a_req = (SLOW_SPEED ** 2 - v_ego ** 2) / (2. * max(dist - SLOW_MARGIN, 1.))
-      if not self.slowing and a_req > SLOW_START:
+      if not self.slowing and (a_req > SLOW_START or self.line_t < LINE_CONFIRM_T):
         return None
       self.slowing = True
       self.state = "slow"
@@ -146,4 +187,3 @@ class StopLinePlanner:
       return None
     self.state = "hold"
     return min(0.5, max(-0.5, 0.5 * (SLOW_SPEED - v_ego))), False
-
