@@ -1,0 +1,134 @@
+# banrig: Lane Guard by Lukas Loetkolben (lukasloetkolben), taken from bfayers/sunnypilot
+# branch vtb-sla-sunnylink-testing-laneguard (openpilot/selfdrive/controls/lib/lane_guard.py), MIT.
+# Always on (no param), right-hand traffic. banrig addition: above CENTER_GUARD_SPEED a sure center line is guarded
+# on straights too (rural roads without edge marking: the original only guarded lines in curves with a curb line).
+import numpy as np
+
+from openpilot.cereal import log
+from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.controls.lib.ldw import CAMERA_OFFSET
+from openpilot.selfdrive.modeld.constants import ModelConstants
+
+LaneChangeState = log.LaneChangeState
+
+# Adds a small curvature on top of the model's so the car body stays inside the lane lines in curves and never
+# crosses a road edge. It stays at zero while the model's planned path keeps MARGIN clear of them.
+
+CAR_HALF_WIDTH = 1.921 / 2  # m, Model Y body without mirrors
+MARGIN = 0.15  # m, gap to keep between the body and a line or road edge
+LOOKAHEAD_T = (1.0, 1.5, 2.0)  # s, points of the planned path that are checked, closer ones oscillate with the steering lag
+MIN_LOOKAHEAD_DIST = 10.0  # m
+MIN_SPEED = 8.0  # m/s
+MIN_LINE_PROB = 0.7
+MIN_LINE_PROB_KEEP = 0.6  # once trusted, a line stays trusted down to this
+MAX_LINE_STD = 0.3  # m
+MAX_EDGE_STD = 1.0  # m
+MAX_EDGE_T = 1.5  # s, the edge 2 s ahead often runs straight on past a junction the model turns into
+MIN_LANE_WIDTH = 2.0  # m, narrower is a misdetection, the car does not fit
+MAX_LANE_WIDTH = 4.5  # m, wider is a missing center line, a merge, an exit or a shoulder, only the right line is guarded
+MAX_LAT_ACCEL = 1.0  # m/s^2
+MAX_LAT_JERK = 4.0  # m/s^3
+LANE_CHANGE_COOLDOWN = 1.0  # s, lines are unguarded this long after a lane change or the blinker, they are reassigned after a lane change
+MIN_CURVE = 1 / 2000.  # 1/m, lane lines are only guarded in curves, where the model cuts them
+LANE_CURVE_T = 2.5
+CENTER_GUARD_SPEED = 75. / 3.6  # banrig: above this the (trusted) center line is guarded on straights too
+CENTER_LINE_PROB = 0.9  # s, how far ahead the lane curvature is measured
+
+
+def get_lane_curvature(v_ego, lines):
+  # curvature of the mean of the lines, positive to the right like desiredCurvature
+  xs = np.linspace(5.0, max(30.0, LANE_CURVE_T * v_ego), 10)
+  center = np.mean([np.interp(xs, x, y) for x, y in lines], axis=0)
+  return 2 * np.polyfit(xs, center, 2)[0]
+
+
+def get_lane_guard_curvature(v_ego, path_x, path_y, left, right, left_edge, right_edge, left_hand_traffic=False, center_sure=False):
+  # left, right, left_edge, right_edge are (x, y) or None when not trusted.
+  # On straights the model leaves the lane on purpose, to pass parked cars or make room in a bike lane for oncoming traffic,
+  # so lane lines are only guarded in curves. Without the curb line (right, left in left-hand traffic), the other one is often
+  # only the imagined middle of the road and is not guarded. Road edges are always guarded.
+  lines = [line for line in (left, right) if line is not None]
+  curb = left if left_hand_traffic else right
+  curve = curb is not None and abs(get_lane_curvature(v_ego, lines)) > MIN_CURVE
+  # banrig: on rural roads the curb line is often missing (no edge marking) while the center line is solid and sure;
+  # at speed there is nothing to pass on purpose, so guard the center line there as well
+  center = left if not left_hand_traffic else right
+  guard_center_only = (not curve) and center_sure and center is not None and v_ego > CENTER_GUARD_SPEED
+
+  curvature = 0.0
+  for t in LOOKAHEAD_T:
+    x = np.interp(t, ModelConstants.T_IDXS, path_x)
+    car_y = np.interp(t, ModelConstants.T_IDXS, path_y) - CAMERA_OFFSET
+    near = t <= MAX_EDGE_T
+    gaps_left = [(car_y - CAR_HALF_WIDTH) - np.interp(x, *left_edge)] if left_edge is not None and near else []
+    gaps_right = [np.interp(x, *right_edge) - (car_y + CAR_HALF_WIDTH)] if right_edge is not None and near else []
+    if guard_center_only:
+      if not left_hand_traffic:
+        gaps_left.append((car_y - CAR_HALF_WIDTH) - np.interp(x, *left))
+      else:
+        gaps_right.append(np.interp(x, *right) - (car_y + CAR_HALF_WIDTH))
+    if curve:
+      left_gap = (car_y - CAR_HALF_WIDTH) - np.interp(x, *left) if left is not None else None
+      right_gap = np.interp(x, *right) - (car_y + CAR_HALF_WIDTH) if right is not None else None
+      lane_width = left_gap + right_gap + 2 * CAR_HALF_WIDTH if left is not None and right is not None else None
+      if lane_width is None or lane_width >= MIN_LANE_WIDTH:
+        # without a center line the far line is often the other road edge, keep guarding the curb line
+        if left_gap is not None and (left_hand_traffic or lane_width < MAX_LANE_WIDTH):
+          gaps_left.append(left_gap)
+        if right_gap is not None and (not left_hand_traffic or lane_width < MAX_LANE_WIDTH):
+          gaps_right.append(right_gap)
+
+    # Getting closer than MARGIN pushes away, and the part over the line counts twice.
+    # pure pursuit: curvature that moves the path by push at distance x
+    push_curvature = 2 / max(x, MIN_LOOKAHEAD_DIST) ** 2
+    point_curvature = 0.0
+    if gaps_left:
+      gap = min(gaps_left)
+      point_curvature += push_curvature * (max(MARGIN - gap, 0.0) + max(-gap, 0.0))
+    if gaps_right:
+      gap = min(gaps_right)
+      point_curvature -= push_curvature * (max(MARGIN - gap, 0.0) + max(-gap, 0.0))
+
+    if abs(point_curvature) > abs(curvature):
+      curvature = point_curvature
+
+  max_curvature = MAX_LAT_ACCEL / max(v_ego, MIN_SPEED) ** 2
+  return float(np.clip(curvature, -max_curvature, max_curvature))
+
+
+class LaneGuard:
+  def __init__(self, dt=DT_CTRL):
+    self.dt = dt
+    self.curvature = 0.0
+    self.lane_change_timer = 0.0
+    self.line_valid = [False, False]  # left, right
+
+  def update(self, v_ego, model_v2, active, blinker=False, left_hand_traffic=False):
+    # a blinker means the driver is about to leave the lane, also below the lane change speed. Road edges stay guarded.
+    if blinker or model_v2.meta.laneChangeState != LaneChangeState.off:
+      self.lane_change_timer = LANE_CHANGE_COOLDOWN
+    else:
+      self.lane_change_timer = max(self.lane_change_timer - self.dt, 0.0)
+
+    target = 0.0
+    lane_lines = model_v2.laneLines
+    if self.lane_change_timer == 0.0 and len(lane_lines) == 4 and len(model_v2.laneLineStds) == 4:
+      for i, idx in enumerate((1, 2)):
+        min_prob = MIN_LINE_PROB_KEEP if self.line_valid[i] else MIN_LINE_PROB
+        self.line_valid[i] = model_v2.laneLineProbs[idx] > min_prob and model_v2.laneLineStds[idx] < MAX_LINE_STD
+    else:
+      self.line_valid = [False, False]
+
+    road_edges = model_v2.roadEdges
+    if active and v_ego > MIN_SPEED and len(model_v2.position.x) == ModelConstants.IDX_N and \
+       len(lane_lines) == 4 and len(model_v2.laneLineStds) == 4 and len(road_edges) == 2 and len(model_v2.roadEdgeStds) == 2:
+      left, right = ((lane_lines[idx].x, lane_lines[idx].y) if self.line_valid[i] else None for i, idx in enumerate((1, 2)))
+      left_edge, right_edge = ((edge.x, edge.y) if std < MAX_EDGE_STD else None for edge, std in zip(road_edges, model_v2.roadEdgeStds, strict=True))
+      center_idx = 2 if left_hand_traffic else 1
+      center_sure = model_v2.laneLineProbs[center_idx] > CENTER_LINE_PROB
+      target = get_lane_guard_curvature(v_ego, model_v2.position.x, model_v2.position.y, left, right, left_edge, right_edge, left_hand_traffic,
+                                        center_sure)
+
+    max_change = MAX_LAT_JERK / max(v_ego, MIN_SPEED) ** 2 * self.dt
+    self.curvature = float(np.clip(target, self.curvature - max_change, self.curvature + max_change))
+    return self.curvature
