@@ -19,6 +19,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.banrig.stopline import StopLinePlanner, read_share
 from openpilot.sunnypilot.banrig.stop_assist import StopAssist
+from openpilot.sunnypilot.banrig.map_poi import MapPoi
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -60,6 +61,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.e2e_curve_t = 0.0
     self.stop_line = StopLinePlanner(dt)  # banrig: Tesla DAS stop line / traffic light
     self.stop_assist = StopAssist(dt)  # banrig: brake along the model's planned stop (port of eyezenheim's stop-line assist)
+    self.map_poi = MapPoi(dt)  # banrig: roundabouts / T-junctions / stop signs ahead from OpenStreetMap + GPS
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -162,6 +164,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         sa = None
       if sa is not None:
         candidates.append((sa[0], LongitudinalPlanSource.e2e, sa[1]))
+
+      # banrig: roundabout / T-junction / stop sign ahead on our road (OpenStreetMap + GPS)
+      try:
+        gps_key = 'gpsLocationExternal' if 'gpsLocationExternal' in sm.data else 'gpsLocation'
+        mp = self.map_poi.update(sm[gps_key], sm.alive[gps_key], v_ego, v_cruise, sm['carState'].gasPressed, not reset_state)
+      except Exception:
+        mp = None
+      if mp is not None:
+        candidates.append((mp[0], LongitudinalPlanSource.cruise, mp[1]))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)

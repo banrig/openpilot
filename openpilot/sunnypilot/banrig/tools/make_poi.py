@@ -1,0 +1,229 @@
+"""
+Build banrig map points (roundabout entries, T-junction road ends, stop signs) from an OSM .pbf.
+Output: npz with "trail" points leading to each target: lat, lon, brg (travel direction, deg), dist (m to target), kind, tid.
+kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign
+usage: python3 make_poi.py in.osm.pbf out.npz
+"""
+import math, sys
+import numpy as np
+import osmium
+
+DRIVE = {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street", "road",
+         "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link"}
+TRAIL_LEN = 450.
+STEP = 20.
+BRG_PROBE = 25.
+T_MIN_TURN = 55.
+R = 6371000.
+
+
+def dist(a, b):
+  dn = math.radians(b[0] - a[0]) * R
+  de = math.radians(b[1] - a[1]) * R * math.cos(math.radians(a[0]))
+  return math.hypot(dn, de)
+
+
+def brg(a, b):
+  dn = math.radians(b[0] - a[0])
+  de = math.radians(b[1] - a[1]) * math.cos(math.radians(a[0]))
+  return math.degrees(math.atan2(de, dn)) % 360.
+
+
+def adiff(a, b):
+  return (a - b + 180.) % 360. - 180.
+
+
+class H(osmium.SimpleHandler):
+  def __init__(self):
+    super().__init__()
+    self.ways = []      # (nodes, coords, oneway, rb, hw)
+    self.stops = {}     # node id -> direction tag
+    self.loc = {}
+
+  def node(self, n):
+    if n.tags.get("highway") == "stop":
+      self.stops[n.id] = n.tags.get("direction", "")
+
+  def way(self, w):
+    hw = w.tags.get("highway")
+    if hw not in DRIVE:
+      return
+    try:
+      nodes = [n.ref for n in w.nodes]
+      coords = [(n.lat, n.lon) for n in w.nodes]
+    except osmium.InvalidLocationError:
+      return
+    if len(nodes) < 2:
+      return
+    rb = w.tags.get("junction") in ("roundabout", "circular")
+    ow = w.tags.get("oneway", "")
+    oneway = 1 if (ow in ("yes", "true", "1") or rb or hw == "motorway") else (-1 if ow == "-1" else 0)
+    self.ways.append((nodes, coords, oneway, rb, hw))
+
+
+def main(src, dst):
+  h = H()
+  h.apply_file(src, locations=True, idx="flex_mem")
+  print("ways", len(h.ways), "stops", len(h.stops), flush=True)
+  ways = h.ways
+  loc = {}
+  inc = {}   # node -> list of (way idx, pos)
+  for wi, (nodes, coords, _, _, _) in enumerate(ways):
+    for p, (n, c) in enumerate(zip(nodes, coords)):
+      loc[n] = c
+      inc.setdefault(n, []).append((wi, p))
+
+  def edges(n):
+    """edges leaving node n: (wi, pos, step) where step +1/-1 along the way"""
+    out = []
+    for wi, p in inc.get(n, ()):
+      L = len(ways[wi][0])
+      if p + 1 < L:
+        out.append((wi, p, 1))
+      if p > 0:
+        out.append((wi, p, -1))
+    return out
+
+  def can_go(wi, step):
+    ow = ways[wi][2]
+    return ow == 0 or ow == step
+
+  def probe(wi, p, step, d=BRG_PROBE):
+    """coordinate ~d m from node (wi,p) along step (stays within the way)"""
+    nodes, coords = ways[wi][0], ways[wi][1]
+    a = coords[p]
+    q = p
+    acc = 0.
+    while 0 <= q + step < len(nodes):
+      acc += dist(coords[q], coords[q + step])
+      q += step
+      if acc >= d:
+        break
+    return coords[q]
+
+  def edge_brg(n, wi, p, step):
+    return brg(loc[n], probe(wi, p, step))
+
+  def trail(n, wi, p, step):
+    """walk back from target node n along edge (wi,p,step) (step = direction away from n). returns points."""
+    pts = []
+    d_tot = 0.
+    nxt_sample = 0.
+    seen = set()
+    cur_w, cur_p, cur_s = wi, p, step
+    prev = loc[n]
+    pts.append((prev[0], prev[1], (edge_brg(n, wi, p, step) + 180.) % 360., 0.))
+    nxt_sample = STEP
+    while d_tot < TRAIL_LEN:
+      nodes, coords = ways[cur_w][0], ways[cur_w][1]
+      q = cur_p + cur_s
+      if not (0 <= q < len(nodes)):
+        break
+      c = coords[q]
+      seg = dist(prev, c)
+      while seg > 0 and d_tot + seg >= nxt_sample and nxt_sample <= TRAIL_LEN:
+        f = (nxt_sample - d_tot) / seg
+        pt = (prev[0] + (c[0] - prev[0]) * f, prev[1] + (c[1] - prev[1]) * f)
+        pts.append((pt[0], pt[1], brg(c, prev), nxt_sample))
+        nxt_sample += STEP
+      d_tot += seg
+      prev = c
+      cur_p = q
+      node = nodes[q]
+      if node in seen:
+        break
+      seen.add(node)
+      if q == 0 or q == len(nodes) - 1 or len(inc.get(node, ())) > 1:
+        # node joins other ways: continue on the straightest edge we could have come from
+        here_dir = brg(c, coords[q - cur_s]) if 0 <= q - cur_s < len(nodes) else None
+        best = None
+        for ew, ep, es in edges(node):
+          if ew == cur_w and es == -cur_s and ep == q:
+            continue
+          if ways[ew][3]:
+            continue
+          if not can_go(ew, -es):      # we travel towards node along -es
+            continue
+          b = edge_brg(node, ew, ep, es)
+          if here_dir is None:
+            continue
+          turn = abs(adiff((b + 180.) % 360., here_dir))
+          if best is None or turn < best[0]:
+            best = (turn, ew, ep, es)
+        # count real alternatives: stop extending at junctions (another approach could merge)
+        if best is None or best[0] > 40.:
+          break
+        cur_w, cur_p, cur_s = best[1], best[2], best[3]
+    return pts
+
+  targets = []   # (kind, node, wi, p, step_away)
+  # roundabout entries + T-ends
+  for n, lst in inc.items():
+    es = edges(n)
+    if len(es) < 3:
+      continue
+    on_rb = any(ways[wi][3] for wi, _ in lst)
+    for wi, p, s in es:
+      if ways[wi][3]:
+        continue
+      if not can_go(wi, -s):       # approach along this edge towards n must be allowed
+        continue
+      if on_rb:
+        targets.append((1, n, wi, p, s))
+        continue
+      a_in = (edge_brg(n, wi, p, s) + 180.) % 360.   # travel direction arriving at n
+      outs = []
+      for ow_, op, os_ in es:
+        if ow_ == wi and os_ == s and op == p:
+          continue
+        if not can_go(ow_, os_):
+          continue
+        outs.append(adiff(edge_brg(n, ow_, op, os_), a_in))
+      if not outs:
+        continue
+      if min(abs(t) for t in outs) >= T_MIN_TURN:
+        targets.append((2, n, wi, p, s))
+  # stop signs
+  nst = 0
+  for n, direc in h.stops.items():
+    for wi, p in inc.get(n, ()):
+      nodes = ways[wi][0]
+      if direc in ("forward", "backward"):
+        cands = [1 if direc == "forward" else -1]
+      else:
+        # travel towards the nearest junction node (degree >= 3) along the way
+        best = None
+        for s in (1, -1):
+          q, d = p, 0.
+          while 0 <= q + s < len(nodes) and d < 80.:
+            d += dist(ways[wi][1][q], ways[wi][1][q + s])
+            q += s
+            if len(edges(nodes[q])) >= 3:
+              if best is None or d < best[0]:
+                best = (d, s)
+              break
+        if best is None:
+          continue
+        cands = [best[1]]
+      for s in cands:
+        if not can_go(wi, s):
+          continue
+        if not (0 <= p - s < len(nodes)):
+          continue
+        targets.append((3, n, wi, p, -s))
+        nst += 1
+  print("targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
+
+  rows = []
+  for tid, (k, n, wi, p, s) in enumerate(targets):
+    for la, lo, b, d in trail(n, wi, p, s):
+      rows.append((la, lo, b, d, k, tid))
+  a = np.array(rows, dtype=np.float64)
+  print("points", len(a), flush=True)
+  np.savez_compressed(dst, lat=a[:, 0].astype(np.float32), lon=a[:, 1].astype(np.float32), brg=a[:, 2].astype(np.int16),
+                      dist=a[:, 3].astype(np.uint16), kind=a[:, 4].astype(np.uint8), tid=a[:, 5].astype(np.int32),
+                      tlat=np.array([loc[t[1]][0] for t in targets], np.float64), tlon=np.array([loc[t[1]][1] for t in targets], np.float64))
+
+
+if __name__ == "__main__":
+  main(sys.argv[1], sys.argv[2])

@@ -1,0 +1,219 @@
+"""
+banrig: slow down before roundabouts, T-junctions (our road ends, only left/right) and stop signs, from
+OpenStreetMap + GPS.
+
+Why: the Tesla autopilot ECU reports no line at a roundabout / give-way, the driving model often brakes only ~5 s
+before it (route 00000017, Nebojsa roundabout: still 91 km/h 260 m before) and sunnypilot's map controller (SCC-M)
+only follows the curvature of the road the car is on.
+
+data/poi_sk.npz is made by tools/make_poi.py from a Geofabrik OSM extract of Slovakia (ODbL, (c) OpenStreetMap
+contributors). For every target it holds a "trail": points every 20 m along the road leading to it (up to 450 m),
+each with the travel direction and the distance left to the target. So curves before the target are handled and a
+target on a side road / the opposite direction never matches (position within 9 m of the trail and heading within
+35 deg).
+
+Output is one more planner candidate (the planner takes the min, so the model / Tesla stop line can always brake
+more): a smooth decel to the target speed at the target, then holding it there. Starts when the needed decel
+reaches START_DECEL, latched per target, cancelled by gas, released when the target is passed or lost.
+"""
+import math
+import os
+import time
+
+import numpy as np
+
+from openpilot.common.swaglog import cloudlog
+
+POI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "poi_sk.npz")
+
+KIND_RB, KIND_T, KIND_STOP = 1, 2, 3
+TARGET_SPEED = {KIND_RB: 35. / 3.6, KIND_T: 20. / 3.6, KIND_STOP: 25. / 3.6}
+TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2.}   # m before the OSM node (node = ring / middle of the junction)
+NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop"}
+
+START_DECEL = -0.7        # m/s^2: start when the needed decel reaches this (90 -> 35 km/h: ~380 m, 90 -> 20 km/h: ~420 m)
+MAX_DECEL = -1.8          # m/s^2
+HOLD_ACCEL = 0.4          # m/s^2: max accel while holding the target speed before the target
+MIN_SPEED = 3.            # m/s
+MAX_GPS_ACC = 12.         # m
+MAX_CROSS = 9.            # m off the trail
+MAX_ALONG = 14.           # m before / after a trail point (points every 20 m)
+MAX_HEADING = 35.         # deg
+LOST_T = 2.0              # s without a match -> release
+CELL = 0.002              # deg grid
+R_EARTH = 6371000.
+
+
+def _key(lat, lon):
+  return np.floor(lat / CELL).astype(np.int64) * 1000000 + np.floor(lon / CELL).astype(np.int64)
+
+
+class MapPoi:
+  def __init__(self, dt, path=POI_PATH):
+    self.dt = dt
+    self.ok = False
+    try:
+      d = np.load(path)
+      lat, lon = d["lat"].astype(np.float64), d["lon"].astype(np.float64)
+      order = np.argsort(_key(lat, lon), kind="stable")
+      self.lat, self.lon = lat[order], lon[order]
+      self.brg = np.radians(d["brg"].astype(np.float64)[order])
+      self.dist = d["dist"].astype(np.float64)[order]
+      self.kind = d["kind"][order]
+      self.tid = d["tid"][order]
+      self.keys = _key(self.lat, self.lon)
+      self.ok = True
+    except Exception:
+      pass
+    self.over = set()      # targets cancelled by gas
+    self.log_n = 0
+    self.prev_state = "off"
+    self.reset()
+    self.fix_t = None
+    self.fix = None
+
+  def reset(self):
+    self.target = None     # (tid, kind)
+    self.latched = False
+    self.lost_t = 0.
+    self.d_last = -1.
+    self.state = "off"
+    self.d = -1.
+
+  def _position(self, gps, v_ego, now):
+    """latest fix, moved forward by v_ego since it arrived (GPS 10 Hz, planner 20 Hz)"""
+    ts = gps.unixTimestampMillis
+    if self.fix is None or ts != self.fix[0]:
+      self.fix = (ts, gps.latitude, gps.longitude, gps.bearingDeg)
+      self.fix_t = now
+    _, lat, lon, b = self.fix
+    s = v_ego * min(now - self.fix_t, 1.0)
+    br = math.radians(b)
+    lat += math.degrees(s * math.cos(br) / R_EARTH)
+    lon += math.degrees(s * math.sin(br) / (R_EARTH * math.cos(math.radians(lat))))
+    return lat, lon, b
+
+  def match(self, lat, lon, bearing):
+    """targets ahead on our road: {tid: (kind, distance_to_target_node)}"""
+    k0 = _key(np.array([lat]), np.array([lon]))[0]
+    idx = []
+    for dk in (-1000000, 0, 1000000):
+      for dl in (-1, 0, 1):
+        k = k0 + dk + dl
+        a, b = np.searchsorted(self.keys, [k, k + 1])
+        if b > a:
+          idx.append(np.arange(a, b))
+    if not idx:
+      return {}
+    i = np.concatenate(idx)
+    dn = np.radians(lat - self.lat[i]) * R_EARTH
+    de = np.radians(lon - self.lon[i]) * R_EARTH * math.cos(math.radians(lat))
+    cb, sb = np.cos(self.brg[i]), np.sin(self.brg[i])
+    along = dn * cb + de * sb          # + = car is past the trail point, towards the target
+    cross = -dn * sb + de * cb
+    dh = np.abs((np.degrees(self.brg[i]) - bearing + 180.) % 360. - 180.)
+    m = (np.abs(cross) <= MAX_CROSS) & (np.abs(along) <= MAX_ALONG) & (dh <= MAX_HEADING)
+    out = {}
+    for j, al in zip(i[m], along[m]):
+      t = int(self.tid[j])
+      dd = self.dist[j] - al
+      if t not in out or dd < out[t][1]:
+        out[t] = (int(self.kind[j]), dd)
+    return out
+
+  def update(self, gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now=None):
+    """returns (accel, False) or None"""
+    out = self._update(gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now)
+    self._log(v_ego, out)
+    return out
+
+  def _log(self, v_ego, out):
+    # error-level events are kept in the uploaded qlog: state changes, and every 0.5 s while braking
+    self.log_n += 1
+    if self.state != self.prev_state or (out is not None and self.log_n >= 10):
+      try:
+        cloudlog.event("banrig_mappoi", error=True, state=self.state, kind=NAMES.get(self.target[1], "") if self.target else "",
+                       d=round(self.d, 1), v=round(v_ego, 2), a=round(out[0], 2) if out is not None else 0.)
+      except Exception:
+        pass
+      self.log_n = 0
+    self.prev_state = self.state
+
+  def _update(self, gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now):
+    now = time.monotonic() if now is None else now
+    self.state, self.d = "off", -1.
+    if not self.ok or not engaged:
+      self.over.clear()
+      self.reset()
+      return None
+    try:
+      if not gps_ok or not gps.hasFix or gps.horizontalAccuracy > MAX_GPS_ACC or v_ego < MIN_SPEED:
+        return self._hold_or_none(v_ego)
+      lat, lon, b = self._position(gps, v_ego, now)
+      found = self.match(lat, lon, b)
+    except Exception:
+      return None
+    self.over &= set(found)
+
+    if self.latched and self.target[0] in found:
+      kind, d = found[self.target[0]]
+      self.lost_t = 0.
+    else:
+      if self.latched and self.d_last > 15.:     # lost before the target (GPS jump): hold a moment
+        self.lost_t += self.dt
+        if self.lost_t < LOST_T:
+          return self._hold_or_none(v_ego)
+      self.reset()
+      if not found:
+        return None
+      # nearest target ahead; when several, the one needing the hardest decel
+      best = None
+      for t, (kind, d) in found.items():
+        if t in self.over:
+          continue
+        de = d - TARGET_MARGIN[kind]
+        if de < -TARGET_MARGIN[kind]:
+          continue
+        need = (TARGET_SPEED[kind] ** 2 - v_ego ** 2) / (2. * max(de, 1.))
+        if best is None or need < best[0]:
+          best = (need, t, kind, d)
+      if best is None:
+        return None
+      self.target = (best[1], best[2])
+      kind, d = best[2], best[3]
+
+    self.d = self.d_last = d
+    de = d - TARGET_MARGIN[kind]
+    if de < -TARGET_MARGIN[kind]:          # passed
+      self.state = "passed"
+      self.latched = False
+      return None
+    if gas_pressed:
+      self.over.add(self.target[0])
+    if self.target[0] in self.over:
+      self.state = "override"
+      self.latched = False
+      return None
+    vt = TARGET_SPEED[kind]
+    if v_cruise <= vt:
+      return None
+    # comfortable braking curve to the target: above it brake, just below it limit acceleration, else nothing
+    v_allow = math.sqrt(vt * vt - 2. * START_DECEL * max(de, 0.))
+    if v_ego >= v_allow:
+      self.latched = True
+      self.state = "slow"
+      if v_ego > vt:
+        return max((vt * vt - v_ego * v_ego) / (2. * max(de, 1.)), MAX_DECEL), False
+      return self._hold_or_none(v_ego)
+    if v_ego > v_allow - 1.5:
+      self.state = "limit"
+      return float(np.clip((v_allow - v_ego) * 0.5, 0., HOLD_ACCEL)), False
+    self.state = "armed"
+    return None
+
+  def _hold_or_none(self, v_ego):
+    if not self.latched or self.target is None or self.target[0] in self.over:
+      return None
+    self.state = "hold"
+    vt = TARGET_SPEED[self.target[1]]
+    return float(np.clip((vt - v_ego) * 0.8, -0.5, HOLD_ACCEL)), False
