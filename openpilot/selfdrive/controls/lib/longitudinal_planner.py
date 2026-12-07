@@ -18,6 +18,7 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.banrig.stopline import StopLinePlanner, read_share
+from openpilot.sunnypilot.banrig.stop_assist import StopAssist
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -58,6 +59,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_should_stop = False
     self.e2e_curve_t = 0.0
     self.stop_line = StopLinePlanner(dt)  # banrig: Tesla DAS stop line / traffic light
+    self.stop_assist = StopAssist(dt)  # banrig: brake along the model's planned stop (port of eyezenheim's stop-line assist)
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -150,6 +152,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         sl = None
       if sl is not None:
         candidates.append((sl[0], LongitudinalPlanSource.e2e, sl[1]))
+
+      # banrig: earlier, smoother braking along the model's planned stop (red light, stop line, stop sign)
+      try:
+        md, lead, das = sm['modelV2'], sm['radarState'].leadOne, read_share()
+        sa = self.stop_assist.update(not reset_state, sm['carState'].gasPressed, v_ego, a_prev, md.velocity.x, md.position.x,
+                                     lead.present, lead.dRel, das[1] if das is not None else None)
+      except Exception:
+        sa = None
+      if sa is not None:
+        candidates.append((sa[0], LongitudinalPlanSource.e2e, sa[1]))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
