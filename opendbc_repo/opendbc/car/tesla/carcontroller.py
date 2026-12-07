@@ -7,6 +7,7 @@ from opendbc.car.tesla.teslacan import TeslaCAN
 from opendbc.car.tesla.values import CarControllerParams
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.sunnypilot.car.tesla.coop_steering import CoopSteeringCarController
+from opendbc.sunnypilot.car.tesla.vtb import VtbSteering
 
 
 def get_safety_CP():
@@ -21,6 +22,8 @@ class CarController(CarControllerBase, CoopSteeringCarController):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     CoopSteeringCarController.__init__(self)
     self.apply_angle_last = 0
+    self.vtb = VtbSteering()  # banrig: dzid26's angle based cooperative steering (follows driver torque)
+    self.vtb_angle = 0.
     self.packer = CANPacker(dbc_names[Bus.party])
     self.tesla_can = TeslaCAN(CP, self.packer)
 
@@ -42,7 +45,9 @@ class CarController(CarControllerBase, CoopSteeringCarController):
       self.apply_angle_last = apply_steer_angle_limits_vm(actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
                                                           lat_active, CarControllerParams, self.VM)
 
-      can_sends.append(self.tesla_can.create_steering_control(self.apply_angle_last, lat_active, self.coop_steering.control_type))
+      # banrig: VTB adds the driver's torque-based angle on top of the limited model angle when Cooperative Steering is on
+      self.vtb_angle, _, control_type = self.vtb.update(self.apply_angle_last, lat_active, self.CP_SP, CS, self.VM)
+      can_sends.append(self.tesla_can.create_steering_control(self.vtb_angle, lat_active, control_type))
 
     if self.frame % 10 == 0:
       can_sends.append(self.tesla_can.create_steering_allowed())
@@ -63,7 +68,8 @@ class CarController(CarControllerBase, CoopSteeringCarController):
 
     # TODO: HUD control
     new_actuators = actuators.as_builder()
-    new_actuators.steeringAngleDeg = self.apply_angle_last
+    new_actuators.steeringAngleDeg = self.vtb_angle
+    new_actuators.torque = float(self.vtb.angle_override)  # banrig: VTB driver override angle [deg], for logs
 
     self.frame += 1
     return new_actuators, can_sends
