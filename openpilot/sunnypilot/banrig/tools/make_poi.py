@@ -1,8 +1,10 @@
 """
 Build banrig map points (roundabout entries, T-junction road ends, stop signs) from an OSM .pbf.
 Output: npz with "trail" points leading to each target: lat, lon, brg (travel direction, deg), dist (m to target), kind, tid.
+ang_r/ang_l (per target id): sharpest turn to the right / left in deg (T-junctions and side roads)
 sig_lat/sig_lon: traffic signals (also signal-controlled crossings)
-kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign
+kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign,
+      4/5/6 side road to the right / left / both (only used with the blinker on; trail EXIT_TRAIL_LEN)
 usage: python3 make_poi.py in.osm.pbf out.npz
 """
 import math, sys
@@ -12,6 +14,10 @@ import osmium
 DRIVE = {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street", "road",
          "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link"}
 TRAIL_LEN = 450.
+EXIT_TRAIL_LEN = 180.
+EXIT_STEP = 30.
+EXIT_SKIP_FROM = {"residential", "living_street", "road"}   # slow streets: the stock turn desire (< 32 km/h) is enough
+EXIT_MIN_TURN, EXIT_MAX_TURN = 35., 165.
 STEP = 20.
 BRG_PROBE = 25.
 T_MIN_TURN = 55.
@@ -109,7 +115,7 @@ def main(src, dst):
   def edge_brg(n, wi, p, step):
     return brg(loc[n], probe(wi, p, step))
 
-  def trail(n, wi, p, step):
+  def trail(n, wi, p, step, max_len=TRAIL_LEN, sample=STEP):
     """walk back from target node n along edge (wi,p,step) (step = direction away from n). returns points."""
     pts = []
     d_tot = 0.
@@ -118,19 +124,19 @@ def main(src, dst):
     cur_w, cur_p, cur_s = wi, p, step
     prev = loc[n]
     pts.append((prev[0], prev[1], (edge_brg(n, wi, p, step) + 180.) % 360., 0.))
-    nxt_sample = STEP
-    while d_tot < TRAIL_LEN:
+    nxt_sample = sample
+    while d_tot < max_len:
       nodes, coords = ways[cur_w][0], ways[cur_w][1]
       q = cur_p + cur_s
       if not (0 <= q < len(nodes)):
         break
       c = coords[q]
       seg = dist(prev, c)
-      while seg > 0 and d_tot + seg >= nxt_sample and nxt_sample <= TRAIL_LEN:
+      while seg > 0 and d_tot + seg >= nxt_sample and nxt_sample <= max_len:
         f = (nxt_sample - d_tot) / seg
         pt = (prev[0] + (c[0] - prev[0]) * f, prev[1] + (c[1] - prev[1]) * f)
         pts.append((pt[0], pt[1], brg(c, prev), nxt_sample))
-        nxt_sample += STEP
+        nxt_sample += sample
       d_tot += seg
       prev = c
       cur_p = q
@@ -162,6 +168,7 @@ def main(src, dst):
     return pts
 
   targets = []   # (kind, node, wi, p, step_away)
+  tang = {}      # target index -> (sharpest right turn, sharpest left turn) in deg, 0 = none
   # roundabout entries + T-ends
   for n, lst in inc.items():
     es = edges(n)
@@ -186,8 +193,17 @@ def main(src, dst):
         outs.append(adiff(edge_brg(n, ow_, op, os_), a_in))
       if not outs:
         continue
+      rights = [t for t in outs if EXIT_MIN_TURN <= t <= EXIT_MAX_TURN]
+      lefts = [-t for t in outs if -EXIT_MAX_TURN <= t <= -EXIT_MIN_TURN]
+      angs = (max(rights) if rights else 0., max(lefts) if lefts else 0.)   # sharpest turn on each side
       if min(abs(t) for t in outs) >= T_MIN_TURN:
         targets.append((2, n, wi, p, s))
+        tang[len(targets) - 1] = angs
+      right = any(EXIT_MIN_TURN <= t <= EXIT_MAX_TURN for t in outs)
+      left = any(-EXIT_MAX_TURN <= t <= -EXIT_MIN_TURN for t in outs)
+      if (right or left) and ways[wi][4] not in EXIT_SKIP_FROM:
+        targets.append((6 if (right and left) else (4 if right else 5), n, wi, p, s))
+        tang[len(targets) - 1] = angs
   # stop signs
   nst = 0
   for n, direc in h.stops.items():
@@ -217,17 +233,19 @@ def main(src, dst):
           continue
         targets.append((3, n, wi, p, -s))
         nst += 1
-  print("targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
+  print("exits", sum(t[0] >= 4 for t in targets), "targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
 
   rows = []
   for tid, (k, n, wi, p, s) in enumerate(targets):
-    for la, lo, b, d in trail(n, wi, p, s):
+    for la, lo, b, d in trail(n, wi, p, s, EXIT_TRAIL_LEN, EXIT_STEP) if k >= 4 else trail(n, wi, p, s):
       rows.append((la, lo, b, d, k, tid))
   a = np.array(rows, dtype=np.float64)
   print("points", len(a), flush=True)
   np.savez_compressed(dst, lat=a[:, 0].astype(np.float32), lon=a[:, 1].astype(np.float32), brg=a[:, 2].astype(np.int16),
                       dist=a[:, 3].astype(np.uint16), kind=a[:, 4].astype(np.uint8), tid=a[:, 5].astype(np.int32),
                       sig_lat=np.array([x[0] for x in h.signals], np.float32), sig_lon=np.array([x[1] for x in h.signals], np.float32),
+                      ang_r=np.array([tang.get(i, (0, 0))[0] for i in range(len(targets))], np.uint8),
+                      ang_l=np.array([tang.get(i, (0, 0))[1] for i in range(len(targets))], np.uint8),
                       tlat=np.array([loc[t[1]][0] for t in targets], np.float64), tlon=np.array([loc[t[1]][1] for t in targets], np.float64))
 
 

@@ -177,7 +177,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # banrig: roundabout / T-junction / stop sign ahead on our road (OpenStreetMap + GPS)
       try:
         gps_key = 'gpsLocationExternal' if 'gpsLocationExternal' in sm.data else 'gpsLocation'
-        mp = self.map_poi.update(sm[gps_key], sm.alive[gps_key], v_ego, v_cruise, sm['carState'].gasPressed, not reset_state)
+        lead = sm['radarState'].leadOne
+        mp = self.map_poi.update(sm[gps_key], sm.alive[gps_key], v_ego, v_cruise, sm['carState'].gasPressed, not reset_state,
+                                 left_blinker=sm['carState'].leftBlinker, right_blinker=sm['carState'].rightBlinker,
+                                 lead_d=lead.dRel if lead.status else None)
       except Exception:
         mp = None
       if mp is not None:
