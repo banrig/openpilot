@@ -1,8 +1,11 @@
+import numpy as np
+
 from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
+from openpilot.sunnypilot.banrig.map_poi import read_turn
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -11,6 +14,12 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
+
+# banrig: with the blinker on towards a side road / T-junction the map (map_poi in plannerd) knows is ahead, the blinker
+# means "turn there": no lane change (into the oncoming lane on a two-lane road), and the turn desire only from
+# TURN_DESIRE_DIST before the junction, so the model turns into that road and not into an earlier driveway.
+TURN_DESIRE_DIST = 35.  # m before the junction node (sharp turn, >= 75 deg)
+TURN_DESIRE_DIST_SHALLOW = 50.  # m: a shallow side road (<= 45 deg) is taken earlier and faster
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -47,12 +56,22 @@ class DesireHelper:
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
+    # banrig: map turn on the blinker side
+    self.map_turn = read_turn() if one_blinker else None
+    if self.map_turn is not None and self.map_turn[0] != ("L" if carstate.leftBlinker else "R"):
+      self.map_turn = None
+    if self.map_turn is not None and self.map_turn[1] > float(np.interp(self.map_turn[2], [45., 75.],
+                                                                          [TURN_DESIRE_DIST_SHALLOW, TURN_DESIRE_DIST])):
+      self.lane_turn_direction = TurnDirection.none     # keep the lane until the junction
+    map_turn_ahead = self.map_turn is not None
+
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
     else:
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed \
+         and not map_turn_ahead:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
@@ -74,7 +93,7 @@ class DesireHelper:
 
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
-        if not one_blinker or below_lane_change_speed:
+        if not one_blinker or below_lane_change_speed or map_turn_ahead:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
