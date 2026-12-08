@@ -102,8 +102,13 @@ class StopLinePlanner:
         self.d_est = pred
         return pred
       if dist > pred + 15.:      # a new line further away
+        slowing, light_seen = self.slowing, self.light_seen
         self.reset_episode()
         self.line_t = self.dt
+        if slowing:                # already slowing (crossing line, then the signal's line behind it): keep on, now to
+          self.slowing = True      # the new line, instead of a 0.6 s release (Galanta, route 00000020)
+          self.light_seen = light_seen
+          self.line_t = LINE_CONFIRM_T
     self.jump_t = 0.
     self.d_est = dist
     return dist
