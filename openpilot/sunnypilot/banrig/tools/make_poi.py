@@ -7,6 +7,7 @@ res_*: points every 20 m along residential (kind 1) / living streets (kind 2) in
 sig_lat/sig_lon: traffic signals (also signal-controlled crossings)
 kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign,
       4/5/6 side road to the right / left / both (only used with the blinker on; trail EXIT_TRAIL_LEN)
+      9 curve of a main road (radius < CURVE_MAX_R), target speed sqrt(CURVE_A_LAT * r) in tspd (km/h)
       8 sharp bend of the road itself (>= BEND_MIN deg within +-BEND_PROBE m, no junction), angle in ang_r / ang_l
       7 roundabout exit, seen from the ring (right blinker; trail RING_TRAIL_LEN along the ring)
 usage: python3 make_poi.py in.osm.pbf out.npz
@@ -30,6 +31,14 @@ STEP = 20.
 BRG_PROBE = 25.
 ANG_PROBE_FAR = 45.
 BEND_PROBE = 20.
+CURVE_PROBE = 25.
+CURVE_PROBE2 = 40.
+CURVE_MAX_R = 220.
+CURVE_A_LAT = 2.3      # m/s^2: comfortable (2.0 was slower than the driver in most curves)
+CURVE_MAX_V = 75.      # km/h: faster curves are left to the model (and data size)
+CURVE_SKIP = {"residential", "living_street", "road"}
+CURVE_TRAIL_LEN = 320.
+CURVE_REGION = (47.70, 16.80, 48.95, 18.90)   # west Slovakia (Bratislava, Trnava, Nitra regions): data size
 BEND_MIN = 60.
 RES_STEP = 20.
 T_MIN_TURN = 55.
@@ -182,6 +191,56 @@ def main(src, dst):
   targets = []   # (kind, node, wi, p, step_away)
   tang = {}      # target index -> (sharpest right turn, sharpest left turn) in deg, 0 = none
   # roundabout entries + T-ends
+  # curves of main roads: radius from 3 points +-CURVE_PROBE m along the way, local minima under CURVE_MAX_R
+  tspd = {}      # target index -> target speed km/h (curves)
+  def along(coords, cum, s_):
+    s_ = min(max(s_, 0.), cum[-1])
+    j = max(1, int(np.searchsorted(cum, s_)))
+    j = min(j, len(cum) - 1)
+    f = (s_ - cum[j - 1]) / max(cum[j] - cum[j - 1], 1e-6)
+    a, b = coords[j - 1], coords[j]
+    return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+  ncurve = 0
+  for wi, (nodes, coords, oneway, rb, hw) in enumerate(ways):
+    if rb or hw in CURVE_SKIP or len(nodes) < 3:
+      continue
+    cum = [0.]
+    for a, b in zip(coords[:-1], coords[1:]):
+      cum.append(cum[-1] + dist(a, b))
+    if cum[-1] < 2 * CURVE_PROBE:
+      continue
+    radii = []
+    for p in range(len(nodes)):
+      if cum[p] < CURVE_PROBE or cum[-1] - cum[p] < CURVE_PROBE:
+        radii.append(1e9)
+        continue
+      rr = []
+      for pr in (CURVE_PROBE, CURVE_PROBE2):    # the gentler of the two: a kink between sparse OSM nodes is no curve
+        A, B, C = along(coords, cum, cum[p] - pr), coords[p], along(coords, cum, cum[p] + pr)
+        a_, b_, c_ = dist(B, C), dist(A, C), dist(A, B)
+        s2 = (a_ + b_ + c_) / 2.
+        area = math.sqrt(max(s2 * (s2 - a_) * (s2 - b_) * (s2 - c_), 0.))
+        rr.append(a_ * b_ * c_ / (4. * area) if area > 1e-3 else 1e9)
+      radii.append(max(rr))
+    for p, r in enumerate(radii):
+      if r >= CURVE_MAX_R:
+        continue
+      if any(radii[q] < r for q in range(len(nodes)) if q != p and abs(cum[q] - cum[p]) < CURVE_PROBE * 1.6):
+        continue
+      la_, lo_ = coords[p]
+      if not (CURVE_REGION[0] <= la_ <= CURVE_REGION[2] and CURVE_REGION[1] <= lo_ <= CURVE_REGION[3]):
+        continue
+      v_kmh = math.sqrt(CURVE_A_LAT * r) * 3.6
+      if v_kmh >= CURVE_MAX_V:
+        continue
+      for s_ in (1, -1):        # arriving from the -s_ side, travelling along +s_ ... the approach edge is s = -s_
+        if not (0 <= p - s_ < len(nodes)) or not can_go(wi, s_):
+          continue
+        targets.append((9, nodes[p], wi, p, -s_))
+        tspd[len(targets) - 1] = v_kmh
+        ncurve += 1
+  print("curves", ncurve, flush=True)
+
   # sharp bends of a road itself (no junction, 2 edges): angle over +-BEND_PROBE m, keep the local maxima
   bend_ang = {}
   for n, lst in inc.items():
@@ -308,6 +367,8 @@ def main(src, dst):
       tr = trail(n, wi, p, s, RING_TRAIL_LEN, RING_STEP, ring=True)
     elif k == 8:
       tr = trail(n, wi, p, s, BEND_TRAIL_LEN, EXIT_STEP)
+    elif k == 9:
+      tr = trail(n, wi, p, s, CURVE_TRAIL_LEN, EXIT_STEP)
     elif k >= 4:
       tr = trail(n, wi, p, s, EXIT_TRAIL_LEN, EXIT_STEP)
     else:
@@ -321,6 +382,7 @@ def main(src, dst):
                       sig_lat=np.array([x[0] for x in h.signals], np.float32), sig_lon=np.array([x[1] for x in h.signals], np.float32),
                       res_lat=res[:, 0].astype(np.float32), res_lon=res[:, 1].astype(np.float32), res_brg=res[:, 2].astype(np.int16),
                       res_kind=res[:, 3].astype(np.uint8), res_ow=res[:, 4].astype(np.int8),
+                      tspd=np.array([tspd.get(i, 0) for i in range(len(targets))], np.uint8),
                       ang_r=np.array([tang.get(i, (0, 0))[0] for i in range(len(targets))], np.uint8),
                       ang_l=np.array([tang.get(i, (0, 0))[1] for i in range(len(targets))], np.uint8),
                       tlat=np.array([loc[t[1]][0] for t in targets], np.float64), tlon=np.array([loc[t[1]][1] for t in targets], np.float64))
