@@ -7,8 +7,14 @@ See the LICENSE.md file in the root directory for more details.
 import numpy as np
 
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
+from openpilot.sunnypilot.banrig.map_poi import read_res
 
 MAX_CAMERA_OFFSET = 0.35  # m, the settings' range
+
+# banrig: narrow two-way streets without a centre line (residential, from the map): the model takes the whole road as
+# its lane and drives in the middle, cutting the corners at turns. Keep RES_KEEP_RIGHT m to the right there (a negative
+# offset moves the model's centre to the right); the filter below blends it in over ~2 s.
+RES_KEEP_RIGHT = -0.40    # m
 
 
 # The offset in use is filtered towards its setting on every calibration message, so a setting changed on the
@@ -57,9 +63,11 @@ class CameraOffsetHelper:
     self.set_offset(offset)
 
   def update(self, model_transform_main, model_transform_extra, sm, main_wide_camera, extra_wide_camera=True):
-    self.actual_camera_offset = (0.9 * self.actual_camera_offset) + (0.1 * self.camera_offset)
-    if abs(self.actual_camera_offset - self.camera_offset) < SETTLED:
-      self.actual_camera_offset = self.camera_offset
+    target = self.camera_offset + (RES_KEEP_RIGHT if read_res() else 0.)
+    k = 0.25 if abs(target - self.actual_camera_offset) > 0.1 else 0.1   # runs at 4 Hz: ~2 s for the street shift
+    self.actual_camera_offset = ((1. - k) * self.actual_camera_offset) + (k * target)
+    if abs(self.actual_camera_offset - target) < SETTLED:
+      self.actual_camera_offset = target
     dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
     height = sm["extrinsicsCalibration"].height[0] if sm['extrinsicsCalibration'].height else 1.22
     rpy_calib = sm['extrinsicsCalibration'].rpyCalib
