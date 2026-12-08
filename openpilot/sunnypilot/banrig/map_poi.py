@@ -62,6 +62,8 @@ TURN_DESIRE_DIST_SHALLOW = 50.  # m: shallow side road (<= 45 deg), taken earlie
 RING_EXIT_DESIRE_DIST = 12.     # m: on the ring, exits are close together - only right at the exit
 TURN_SHARE_PATH = "/dev/shm/banrig_turn" if os.path.isdir("/dev/shm") else "/tmp/banrig_turn"
 TURN_SHARE_MAX_AGE = 0.5  # s
+RES_SHARE_PATH = "/dev/shm/banrig_res" if os.path.isdir("/dev/shm") else "/tmp/banrig_res"
+RES_SHARE_MAX_AGE = 1.0   # s
 EXIT_MAX_NEED = -1.6      # m/s^2: blinker on too late for a comfortable slow-down -> leave that turn to the driver
 OVERTAKE_SPEED = 60. / 3.6   # route 23: a village left turn at 41-50 km/h behind a car was taken for overtaking
 TURN_INFO_MAX = 260.      # m: a turn further ahead does not block a lane change (T-junction at the end of a long road)
@@ -296,7 +298,17 @@ class MapPoi:
         self.state = "res" if self.res_kind_now == 1 else "res_zone"
     self._log(v_ego, out)
     self._write_turn()
+    self._write_res()
     return out
+
+  def _write_res(self):
+    try:
+      tmp = RES_SHARE_PATH + ".tmp"
+      with open(tmp, "w") as f:
+        f.write(f"{time.monotonic():.3f} {self.res_kind_now}")
+      os.replace(tmp, RES_SHARE_PATH)
+    except Exception:
+      pass
 
   def _write_turn(self):
     try:
@@ -475,3 +487,15 @@ def read_turn():
     return side, float(d), float(ang)
   except Exception:
     return None
+
+
+def read_res():
+  """for modeld (camera offset): residential street kind we drive on (1 street, 2 living street), 0 = none"""
+  try:
+    with open(RES_SHARE_PATH) as f:
+      t, kind = f.read().split()
+    if time.monotonic() - float(t) > RES_SHARE_MAX_AGE:
+      return 0
+    return int(kind)
+  except Exception:
+    return 0
