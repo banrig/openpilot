@@ -26,20 +26,27 @@ from openpilot.common.swaglog import cloudlog
 
 POI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "poi_sk.npz")
 
-KIND_RB, KIND_T, KIND_STOP, KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT = 1, 2, 3, 4, 5, 6, 7
+KIND_RB, KIND_T, KIND_STOP, KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT, KIND_BEND = 1, 2, 3, 4, 5, 6, 7, 8
 EXITS = (KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT)
 RIGHT_ONLY = (KIND_EXIT_R, KIND_RING_EXIT)
 TARGET_SPEED = {KIND_RB: 35. / 3.6, KIND_T: 20. / 3.6, KIND_STOP: 25. / 3.6,
-                KIND_EXIT_R: 22. / 3.6, KIND_EXIT_L: 22. / 3.6, KIND_EXIT_LR: 22. / 3.6, KIND_RING_EXIT: 30. / 3.6}
-TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 12., KIND_EXIT_L: 12., KIND_EXIT_LR: 12., KIND_RING_EXIT: 3.}  # m before the OSM node
+                KIND_EXIT_R: 22. / 3.6, KIND_EXIT_L: 22. / 3.6, KIND_EXIT_LR: 22. / 3.6, KIND_RING_EXIT: 30. / 3.6,
+                KIND_BEND: 20. / 3.6}
+TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 12., KIND_EXIT_L: 12., KIND_EXIT_LR: 12., KIND_RING_EXIT: 3.,
+                 KIND_BEND: 8.}  # m before the OSM node
 NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop", KIND_EXIT_R: "exit_r", KIND_EXIT_L: "exit_l",
-         KIND_EXIT_LR: "exit_lr", KIND_RING_EXIT: "ring_exit"}
+         KIND_EXIT_LR: "exit_lr", KIND_RING_EXIT: "ring_exit", KIND_BEND: "bend"}
 
 # side roads (kinds 4-6) only count with the blinker on towards them: slow down for the turn, and tell the desire
 # helper (modeld) where the turn is, so an early blinker is not a lane change and the turn is planned into the right road
 # turn speed by the angle of the side road / T-junction branch on the blinker side (OSM geometry, deg)
-TURN_ANGLE_BP = [35., 45., 60., 90., 120., 150.]
-TURN_SPEED_V = [30. / 3.6, 25. / 3.6, 22. / 3.6, 20. / 3.6, 15. / 3.6, 13. / 3.6]
+TURN_ANGLE_BP = [35., 45., 60., 90., 120., 150.]   # deg
+# Tesla / panda lateral accel limit (~3 m/s^2): at 20 km/h the tightest turn comma can steer is r ~10 m, a village
+# street corner needs 6-8 m -> 15 km/h for 90 deg (route 23: comma reached 89 of the 350 deg the turn needed at 16 km/h)
+TURN_SPEED_V = [30. / 3.6, 25. / 3.6, 20. / 3.6, 15. / 3.6, 12. / 3.6, 10. / 3.6]
+# a bend is measured over +-20 m, so its radius is bigger than a street corner's: 60 deg ~ r 38 m, 90 deg ~ r 25 m
+BEND_ANGLE_BP = [60., 90., 120., 150.]
+BEND_SPEED_V = [30. / 3.6, 22. / 3.6, 18. / 3.6, 15. / 3.6]
 TURN_DECEL = -1.0         # m/s^2: braking curve for a turn the driver signalled (blinker usually only 50-85 m before)
 
 # residential streets (region of make_poi RESIDENTIAL_REGION): cap the speed while driving in them
@@ -56,7 +63,7 @@ RING_EXIT_DESIRE_DIST = 12.     # m: on the ring, exits are close together - onl
 TURN_SHARE_PATH = "/dev/shm/banrig_turn" if os.path.isdir("/dev/shm") else "/tmp/banrig_turn"
 TURN_SHARE_MAX_AGE = 0.5  # s
 EXIT_MAX_NEED = -1.6      # m/s^2: blinker on too late for a comfortable slow-down -> leave that turn to the driver
-OVERTAKE_SPEED = 45. / 3.6
+OVERTAKE_SPEED = 60. / 3.6   # route 23: a village left turn at 41-50 km/h behind a car was taken for overtaking
 TURN_INFO_MAX = 260.      # m: a turn further ahead does not block a lane change (T-junction at the end of a long road)
 OVERTAKE_LEAD = 80.       # m: left blinker above OVERTAKE_SPEED with a lead this close = overtaking, not a turn
 
@@ -65,6 +72,7 @@ MAX_DECEL = -1.8          # m/s^2
 HOLD_ACCEL = 0.4          # m/s^2: max accel while holding the target speed before the target
 MIN_SPEED = 3.            # m/s
 MAX_GPS_ACC = 12.         # m
+GOOD_NOFIX_ACC = 8.       # m: accepted without the fix flag
 MAX_CROSS = 9.            # m off the trail
 MAX_ALONG = 16.           # m before / after a trail point (points every 20 m, side-road trails every 30 m)
 MAX_HEADING = 35.         # deg
@@ -310,6 +318,9 @@ class MapPoi:
 
   def vt(self, tid, kind):
     """target speed; for a turn (side road / T-junction with the blinker towards it) by the turn angle"""
+    if kind == KIND_BEND:            # sharp bend of the road itself (no junction): always, by its angle
+      ang = max(self.turn_angle(tid, "R"), self.turn_angle(tid, "L"))
+      return float(np.interp(ang, BEND_ANGLE_BP, BEND_SPEED_V)) if ang > 0. else TARGET_SPEED[kind]
     if self.blinker is not None and (kind in EXITS or kind == KIND_T) and kind != KIND_RING_EXIT:
       ang = self.turn_angle(tid, self.blinker)
       if ang > 0.:
@@ -340,7 +351,9 @@ class MapPoi:
           if (self.vt(t, kind) ** 2 - v_ego ** 2) / (2. * max(de, 1.)) < EXIT_MAX_NEED:
             self.over.add(t)          # too late / too fast for this turn: no braking, driver decides
       out[t] = (kind, d)
-      if side is not None and (kind in EXITS or kind == KIND_T) and -TARGET_MARGIN[kind] < d < TURN_INFO_MAX:
+      bend_side_ok = kind != KIND_BEND or self.turn_angle(t, side or "R") > 0.
+      if side is not None and (kind in EXITS or kind in (KIND_T, KIND_BEND)) and bend_side_ok and \
+         -TARGET_MARGIN[kind] < d < TURN_INFO_MAX:
         if self.turn is None or d < self.turn[1]:
           self.turn = (side, d, self.desire_dist(t, kind, side))
     return out
@@ -364,7 +377,9 @@ class MapPoi:
       return None
     found = None
     try:
-      if gps_ok and gps.hasFix and gps.horizontalAccuracy <= MAX_GPS_ACC and v_ego >= MIN_SPEED:
+      # hasFix stays False for minutes after a cold start although the position is already good (route 23: 4-8 m)
+      gps_good = gps.horizontalAccuracy <= (MAX_GPS_ACC if gps.hasFix else GOOD_NOFIX_ACC)
+      if gps_ok and gps_good and v_ego >= MIN_SPEED:
         lat, lon, b = self._position(gps, v_ego, now)
         self.pos = (lat, lon, b, now)
         found = self.match(lat, lon, b)
@@ -429,10 +444,13 @@ class MapPoi:
     v_allow = math.sqrt(vt * vt - 2. * decel * max(de, 0.))
     if v_ego >= v_allow:
       self.latched = True
+    if self.latched:
+      if v_ego <= vt:
+        return self._hold_or_none(v_ego)
+      # follow the braking curve smoothly: its own decel + a correction towards it (route 23: the old
+      # brake / don't-brake switching alternated -1.0 / +0.3 every cycle)
       self.state = "slow"
-      if v_ego > vt:
-        return max((vt * vt - v_ego * v_ego) / (2. * max(de, 1.)), MAX_DECEL), False
-      return self._hold_or_none(v_ego)
+      return float(np.clip(decel + 1.0 * (v_allow - v_ego), MAX_DECEL, HOLD_ACCEL)), False
     if v_ego > v_allow - 1.5:
       self.state = "limit"
       return float(np.clip((v_allow - v_ego) * 0.5, 0., HOLD_ACCEL)), False
