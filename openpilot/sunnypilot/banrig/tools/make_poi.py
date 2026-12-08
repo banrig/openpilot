@@ -7,6 +7,7 @@ res_*: points every 20 m along residential (kind 1) / living streets (kind 2) in
 sig_lat/sig_lon: traffic signals (also signal-controlled crossings)
 kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign,
       4/5/6 side road to the right / left / both (only used with the blinker on; trail EXIT_TRAIL_LEN)
+      8 sharp bend of the road itself (>= BEND_MIN deg within +-BEND_PROBE m, no junction), angle in ang_r / ang_l
       7 roundabout exit, seen from the ring (right blinker; trail RING_TRAIL_LEN along the ring)
 usage: python3 make_poi.py in.osm.pbf out.npz
 """
@@ -23,10 +24,13 @@ EXIT_SKIP_FROM = {"residential", "living_street", "road"}   # slow streets: the 
 RESIDENTIAL_REGION = (47.72, 16.95, 48.88, 18.25)            # ... except around Trnava region (home area): all streets
 EXIT_MIN_TURN, EXIT_MAX_TURN = 35., 165.
 RING_TRAIL_LEN = 60.
+BEND_TRAIL_LEN = 200.
 RING_STEP = 8.
 STEP = 20.
 BRG_PROBE = 25.
 ANG_PROBE_FAR = 45.
+BEND_PROBE = 20.
+BEND_MIN = 60.
 RES_STEP = 20.
 T_MIN_TURN = 55.
 R = 6371000.
@@ -178,6 +182,32 @@ def main(src, dst):
   targets = []   # (kind, node, wi, p, step_away)
   tang = {}      # target index -> (sharpest right turn, sharpest left turn) in deg, 0 = none
   # roundabout entries + T-ends
+  # sharp bends of a road itself (no junction, 2 edges): angle over +-BEND_PROBE m, keep the local maxima
+  bend_ang = {}
+  for n, lst in inc.items():
+    es = edges(n)
+    if len(es) != 2 or any(ways[wi][3] for wi, _ in lst):
+      continue
+    (w1, p1, s1), (w2, p2, s2) = es
+    t = adiff(brg(loc[n], probe(w2, p2, s2, BEND_PROBE)), (brg(loc[n], probe(w1, p1, s1, BEND_PROBE)) + 180.) % 360.)
+    bend_ang[n] = t      # travelling in along edge 1, out along edge 2 (the other way round: -t)
+  for n, t in bend_ang.items():
+    if abs(t) < BEND_MIN:
+      continue
+    nbrs = []
+    for wi, p in inc[n]:
+      nodes = ways[wi][0]
+      for q in (p - 1, p + 1):
+        if 0 <= q < len(nodes) and nodes[q] in bend_ang and dist(loc[n], loc[nodes[q]]) < BEND_PROBE:
+          nbrs.append(abs(bend_ang[nodes[q]]))
+    if nbrs and max(nbrs) > abs(t):
+      continue
+    (w1, p1, s1), (w2, p2, s2) = edges(n)
+    for (wi, p, s), tt in (((w1, p1, s1), t), ((w2, p2, s2), -t)):
+      if can_go(wi, -s):
+        targets.append((8, n, wi, p, s))
+        tang[len(targets) - 1] = (tt, 0.) if tt > 0 else (0., -tt)
+
   for n, lst in inc.items():
     es = edges(n)
     if len(es) < 3:
@@ -250,7 +280,7 @@ def main(src, dst):
           continue
         targets.append((3, n, wi, p, -s))
         nst += 1
-  print("ring exits", sum(t[0] == 7 for t in targets), "exits", sum(4 <= t[0] <= 6 for t in targets), "targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
+  print("bends", sum(t[0] == 8 for t in targets), "ring exits", sum(t[0] == 7 for t in targets), "exits", sum(4 <= t[0] <= 6 for t in targets), "targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
 
   # residential streets / living streets in the region: points along them (speed cap while driving there)
   res = []
@@ -276,6 +306,8 @@ def main(src, dst):
   for tid, (k, n, wi, p, s) in enumerate(targets):
     if k == 7:
       tr = trail(n, wi, p, s, RING_TRAIL_LEN, RING_STEP, ring=True)
+    elif k == 8:
+      tr = trail(n, wi, p, s, BEND_TRAIL_LEN, EXIT_STEP)
     elif k >= 4:
       tr = trail(n, wi, p, s, EXIT_TRAIL_LEN, EXIT_STEP)
     else:
