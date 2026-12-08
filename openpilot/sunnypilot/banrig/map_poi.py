@@ -92,6 +92,7 @@ class MapPoi:
       pass
     self.over = set()      # targets cancelled by gas
     self.exit_seen = set()
+    self.err_t = -1e9
     self.blinker = None
     self.lead_d = None
     self.turn = None
@@ -167,6 +168,23 @@ class MapPoi:
     cross = -dn * math.sin(br) + de * math.cos(br)
     return bool(np.any((along > -20.) & (along < ahead) & (np.abs(cross) < side)))
 
+  def update_from_sm(self, sm, v_ego, v_cruise, engaged):
+    """planner entry: reads the messages itself (one place for the field names, tested against the cereal schema)"""
+    try:
+      gps_key = 'gpsLocationExternal' if 'gpsLocationExternal' in sm.data else 'gpsLocation'
+      cs = sm['carState']
+      lead = sm['radarState'].leadOne
+      return self.update(sm[gps_key], sm.alive[gps_key], v_ego, v_cruise, cs.gasPressed, engaged,
+                         left_blinker=cs.leftBlinker, right_blinker=cs.rightBlinker,
+                         lead_d=lead.dRel if lead.present else None)
+    except Exception:
+      # never silent again (route 00000021: a wrong field name disabled the whole module for a drive)
+      now = time.monotonic()
+      if now - self.err_t > 60.:
+        self.err_t = now
+        cloudlog.exception("banrig_mappoi_error")
+      return None
+
   def update(self, gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now=None, left_blinker=False, right_blinker=False,
              lead_d=None):
     """returns (accel, False) or None"""
@@ -232,7 +250,7 @@ class MapPoi:
     if self.state != self.prev_state or (out is not None and self.log_n >= 10):
       try:
         cloudlog.event("banrig_mappoi", error=True, state=self.state, kind=NAMES.get(self.target[1], "") if self.target else "",
-                       d=round(self.d, 1), v=round(v_ego, 2), a=round(out[0], 2) if out is not None else 0.)
+                       d=round(float(self.d), 1), v=round(float(v_ego), 2), a=round(float(out[0]), 2) if out is not None else 0.)
       except Exception:
         pass
       self.log_n = 0
