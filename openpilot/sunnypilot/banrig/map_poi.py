@@ -43,10 +43,10 @@ NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop", KIND_EX
 TURN_ANGLE_BP = [35., 45., 60., 90., 120., 150.]   # deg
 # Tesla / panda lateral accel limit (~3 m/s^2): at 20 km/h the tightest turn comma can steer is r ~10 m, a village
 # street corner needs 6-8 m -> 15 km/h for 90 deg (route 23: comma reached 89 of the 350 deg the turn needed at 16 km/h)
-TURN_SPEED_V = [30. / 3.6, 25. / 3.6, 20. / 3.6, 15. / 3.6, 12. / 3.6, 10. / 3.6]
+TURN_SPEED_V = [35. / 3.6, 30. / 3.6, 25. / 3.6, 20. / 3.6, 17. / 3.6, 15. / 3.6]   # +5 km/h after the driver's test: too slow
 # a bend is measured over +-20 m, so its radius is bigger than a street corner's: 60 deg ~ r 38 m, 90 deg ~ r 25 m
 BEND_ANGLE_BP = [60., 90., 120., 150.]
-BEND_SPEED_V = [30. / 3.6, 22. / 3.6, 18. / 3.6, 15. / 3.6]
+BEND_SPEED_V = [35. / 3.6, 27. / 3.6, 23. / 3.6, 20. / 3.6]   # +5 km/h after the driver's test
 TURN_DECEL = -1.0         # m/s^2: braking curve for a turn the driver signalled (blinker usually only 50-85 m before)
 
 # residential streets (region of make_poi RESIDENTIAL_REGION): cap the speed while driving in them
