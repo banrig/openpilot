@@ -31,7 +31,7 @@ EXITS = (KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT)
 RIGHT_ONLY = (KIND_EXIT_R, KIND_RING_EXIT)
 TARGET_SPEED = {KIND_RB: 35. / 3.6, KIND_T: 20. / 3.6, KIND_STOP: 25. / 3.6,
                 KIND_EXIT_R: 22. / 3.6, KIND_EXIT_L: 22. / 3.6, KIND_EXIT_LR: 22. / 3.6, KIND_RING_EXIT: 30. / 3.6}
-TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 6., KIND_EXIT_L: 6., KIND_EXIT_LR: 6., KIND_RING_EXIT: 3.}  # m before the OSM node
+TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 12., KIND_EXIT_L: 12., KIND_EXIT_LR: 12., KIND_RING_EXIT: 3.}  # m before the OSM node
 NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop", KIND_EXIT_R: "exit_r", KIND_EXIT_L: "exit_l",
          KIND_EXIT_LR: "exit_lr", KIND_RING_EXIT: "ring_exit"}
 
@@ -39,7 +39,17 @@ NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop", KIND_EX
 # helper (modeld) where the turn is, so an early blinker is not a lane change and the turn is planned into the right road
 # turn speed by the angle of the side road / T-junction branch on the blinker side (OSM geometry, deg)
 TURN_ANGLE_BP = [35., 45., 60., 90., 120., 150.]
-TURN_SPEED_V = [45. / 3.6, 40. / 3.6, 32. / 3.6, 22. / 3.6, 17. / 3.6, 14. / 3.6]
+TURN_SPEED_V = [30. / 3.6, 25. / 3.6, 22. / 3.6, 20. / 3.6, 15. / 3.6, 13. / 3.6]
+TURN_DECEL = -1.0         # m/s^2: braking curve for a turn the driver signalled (blinker usually only 50-85 m before)
+
+# residential streets (region of make_poi RESIDENTIAL_REGION): cap the speed while driving in them
+RES_SPEED = {1: 35. / 3.6, 2: 20. / 3.6}   # residential street / living street (obytna zona: 20 km/h by law)
+RES_CROSS = 7.            # m
+RES_ALONG = 12.           # m (points every 20 m)
+RES_HEADING = 35.         # deg
+RES_ON_T = 1.5            # s matched before the cap starts (a main road passing a side street must not trigger)
+RES_OFF_T = 1.5           # s not matched -> off the residential street
+RES_DECEL = -0.8          # m/s^2
 TURN_DESIRE_DIST = 35.          # m before the node: sharp turn (>= 75 deg)
 TURN_DESIRE_DIST_SHALLOW = 50.  # m: shallow side road (<= 45 deg), taken earlier and faster
 RING_EXIT_DESIRE_DIST = 12.     # m: on the ring, exits are close together - only right at the exit
@@ -87,6 +97,16 @@ class MapPoi:
       self.kind = d["kind"][order]
       self.tid = d["tid"][order]
       self.keys = _key(self.lat, self.lon)
+      self.res_ok = False
+      if "res_lat" in d:
+        rl, ro = d["res_lat"].astype(np.float32), d["res_lon"].astype(np.float32)
+        ordr = np.argsort(_key(rl, ro), kind="stable")
+        self.res_lat, self.res_lon = rl[ordr], ro[ordr]
+        self.res_brg = d["res_brg"][ordr].astype(np.float32)
+        self.res_kind = d["res_kind"][ordr]
+        self.res_ow = d["res_ow"][ordr]
+        self.res_keys = _key(self.res_lat, self.res_lon)
+        self.res_ok = len(self.res_lat) > 0
       self.ang_r = d["ang_r"].astype(np.float32)
       self.ang_l = d["ang_l"].astype(np.float32)
       self.sig_lat = d["sig_lat"].astype(np.float64)
@@ -97,6 +117,11 @@ class MapPoi:
     self.over = set()      # targets cancelled by gas
     self.exit_seen = set()
     self.err_t = -1e9
+    self.res_ok = getattr(self, "res_ok", False)
+    self.res_kind_now = 0      # residential kind we are on (after RES_ON_T), 0 = none
+    self.res_on_t = 0.
+    self.res_off_t = 0.
+    self.res_over = False      # gas pressed on this residential street
     self.blinker = None
     self.lead_d = None
     self.turn = None
@@ -127,6 +152,65 @@ class MapPoi:
     lat += math.degrees(s * math.cos(br) / R_EARTH)
     lon += math.degrees(s * math.sin(br) / (R_EARTH * math.cos(math.radians(lat))))
     return lat, lon, b
+
+  def match_res(self, lat, lon, bearing):
+    """residential kind (1 / 2) of the street we drive on, 0 if none"""
+    k0 = int(_key(np.array([lat]), np.array([lon]))[0])
+    idx = []
+    for dk in (-KEY_MUL, 0, KEY_MUL):
+      for dl in (-1, 0, 1):
+        k = k0 + dk + dl
+        a, b = np.searchsorted(self.res_keys, [k, k + 1])
+        if b > a:
+          idx.append(np.arange(a, b))
+    if not idx:
+      return 0
+    i = np.concatenate(idx)
+    dn = np.radians(lat - self.res_lat[i]) * R_EARTH
+    de = np.radians(lon - self.res_lon[i]) * R_EARTH * math.cos(math.radians(lat))
+    br = np.radians(self.res_brg[i])
+    along = dn * np.cos(br) + de * np.sin(br)
+    cross = -dn * np.sin(br) + de * np.cos(br)
+    dh = np.abs((self.res_brg[i] - bearing + 180.) % 360. - 180.)    # 0 = along the way's direction
+    ow = self.res_ow[i]
+    head_ok = np.where(ow == 1, dh <= RES_HEADING, np.where(ow == -1, dh >= 180. - RES_HEADING,
+                                                             (dh <= RES_HEADING) | (dh >= 180. - RES_HEADING)))
+    m = (np.abs(cross) <= RES_CROSS) & (np.abs(along) <= RES_ALONG) & head_ok
+    if not m.any():
+      return 0
+    return int(self.res_kind[i][m].max())
+
+  def _res_cap(self, v_ego, v_cruise, gas_pressed, engaged):
+    """speed cap in residential streets; returns accel or None"""
+    self.res_state = "off"
+    if not self.res_ok or self.pos is None:
+      return None
+    lat, lon, b, t = self.pos
+    if self._now - t > 0.5:          # no fresh position (standstill / no GPS): keep what we had
+      kind = self.res_kind_now
+    else:
+      kind = self.match_res(lat, lon, b)
+    if kind:
+      self.res_off_t = 0.
+      self.res_on_t += self.dt
+      if self.res_on_t >= RES_ON_T:
+        self.res_kind_now = max(kind, self.res_kind_now) if self.res_kind_now else kind
+    else:
+      self.res_off_t += self.dt
+      if self.res_off_t >= RES_OFF_T:
+        self.res_kind_now, self.res_on_t, self.res_over = 0, 0., False
+    if not self.res_kind_now or not engaged:
+      return None
+    if gas_pressed:
+      self.res_over = True
+    if self.res_over:
+      self.res_state = "res_override"
+      return None
+    cap = RES_SPEED[self.res_kind_now]
+    if v_cruise <= cap or v_ego < cap - 2.5:   # well below the cap: normal acceleration
+      return None
+    self.res_state = "res"
+    return float(np.clip(0.5 * (cap - v_ego), RES_DECEL, 0.4))
 
   def match(self, lat, lon, bearing):
     """targets ahead on our road: {tid: (kind, distance_to_target_node)}"""
@@ -195,7 +279,13 @@ class MapPoi:
     self.blinker = "L" if left_blinker and not right_blinker else ("R" if right_blinker and not left_blinker else None)
     self.lead_d = lead_d
     self.turn = None
+    self._now = time.monotonic() if now is None else now
     out = self._update(gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now)
+    res = self._res_cap(v_ego, v_cruise, gas_pressed, engaged)
+    if res is not None and (out is None or res < out[0]):
+      out = (res, False)
+      if self.state in ("off", "armed"):
+        self.state = "res" if self.res_kind_now == 1 else "res_zone"
     self._log(v_ego, out)
     self._write_turn()
     return out
@@ -335,7 +425,8 @@ class MapPoi:
     if v_cruise <= vt:
       return None
     # comfortable braking curve to the target: above it brake, just below it limit acceleration, else nothing
-    v_allow = math.sqrt(vt * vt - 2. * START_DECEL * max(de, 0.))
+    decel = TURN_DECEL if (self.blinker is not None and kind in EXITS) else START_DECEL
+    v_allow = math.sqrt(vt * vt - 2. * decel * max(de, 0.))
     if v_ego >= v_allow:
       self.latched = True
       self.state = "slow"
