@@ -7,7 +7,7 @@ before it (route 00000017, Nebojsa roundabout: still 91 km/h 260 m before) and s
 only follows the curvature of the road the car is on.
 
 data/poi_sk.npz is made by tools/make_poi.py from a Geofabrik OSM extract of Slovakia (ODbL, (c) OpenStreetMap
-contributors). For every target it holds a "trail": points every 20 m along the road leading to it (up to 450 m; side roads 180 m every 30 m),
+contributors). For every target it holds a "trail": points every 20 m along the road leading to it (up to 450 m; side roads 260 m every 30 m),
 each with the travel direction and the distance left to the target. So curves before the target are handled and a
 target on a side road / the opposite direction never matches (position within 9 m of the trail and heading within
 35 deg).
@@ -26,24 +26,28 @@ from openpilot.common.swaglog import cloudlog
 
 POI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "poi_sk.npz")
 
-KIND_RB, KIND_T, KIND_STOP, KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR = 1, 2, 3, 4, 5, 6
-EXITS = (KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR)
+KIND_RB, KIND_T, KIND_STOP, KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT = 1, 2, 3, 4, 5, 6, 7
+EXITS = (KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT)
+RIGHT_ONLY = (KIND_EXIT_R, KIND_RING_EXIT)
 TARGET_SPEED = {KIND_RB: 35. / 3.6, KIND_T: 20. / 3.6, KIND_STOP: 25. / 3.6,
-                KIND_EXIT_R: 22. / 3.6, KIND_EXIT_L: 22. / 3.6, KIND_EXIT_LR: 22. / 3.6}
-TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 6., KIND_EXIT_L: 6., KIND_EXIT_LR: 6.}  # m before the OSM node
+                KIND_EXIT_R: 22. / 3.6, KIND_EXIT_L: 22. / 3.6, KIND_EXIT_LR: 22. / 3.6, KIND_RING_EXIT: 30. / 3.6}
+TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 6., KIND_EXIT_L: 6., KIND_EXIT_LR: 6., KIND_RING_EXIT: 3.}  # m before the OSM node
 NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop", KIND_EXIT_R: "exit_r", KIND_EXIT_L: "exit_l",
-         KIND_EXIT_LR: "exit_lr"}
+         KIND_EXIT_LR: "exit_lr", KIND_RING_EXIT: "ring_exit"}
 
 # side roads (kinds 4-6) only count with the blinker on towards them: slow down for the turn, and tell the desire
 # helper (modeld) where the turn is, so an early blinker is not a lane change and the turn is planned into the right road
 # turn speed by the angle of the side road / T-junction branch on the blinker side (OSM geometry, deg)
 TURN_ANGLE_BP = [35., 45., 60., 90., 120., 150.]
 TURN_SPEED_V = [45. / 3.6, 40. / 3.6, 32. / 3.6, 22. / 3.6, 17. / 3.6, 14. / 3.6]
+TURN_DESIRE_DIST = 35.          # m before the node: sharp turn (>= 75 deg)
+TURN_DESIRE_DIST_SHALLOW = 50.  # m: shallow side road (<= 45 deg), taken earlier and faster
+RING_EXIT_DESIRE_DIST = 12.     # m: on the ring, exits are close together - only right at the exit
 TURN_SHARE_PATH = "/dev/shm/banrig_turn" if os.path.isdir("/dev/shm") else "/tmp/banrig_turn"
 TURN_SHARE_MAX_AGE = 0.5  # s
 EXIT_MAX_NEED = -1.6      # m/s^2: blinker on too late for a comfortable slow-down -> leave that turn to the driver
 OVERTAKE_SPEED = 45. / 3.6
-TURN_INFO_MAX = 200.      # m: a turn further ahead does not block a lane change (T-junction at the end of a long road)
+TURN_INFO_MAX = 260.      # m: a turn further ahead does not block a lane change (T-junction at the end of a long road)
 OVERTAKE_LEAD = 80.       # m: left blinker above OVERTAKE_SPEED with a lead this close = overtaking, not a turn
 
 START_DECEL = -0.7        # m/s^2: start when the needed decel reaches this (90 -> 35 km/h: ~380 m, 90 -> 20 km/h: ~420 m)
@@ -216,11 +220,18 @@ class MapPoi:
 
   def vt(self, tid, kind):
     """target speed; for a turn (side road / T-junction with the blinker towards it) by the turn angle"""
-    if self.blinker is not None and (kind in EXITS or kind == KIND_T):
+    if self.blinker is not None and (kind in EXITS or kind == KIND_T) and kind != KIND_RING_EXIT:
       ang = self.turn_angle(tid, self.blinker)
       if ang > 0.:
         return float(np.interp(ang, TURN_ANGLE_BP, TURN_SPEED_V))
     return TARGET_SPEED[kind]
+
+  def desire_dist(self, tid, kind, side):
+    """distance before the junction node from which the turn desire is given"""
+    if kind == KIND_RING_EXIT:
+      return RING_EXIT_DESIRE_DIST
+    ang = self.turn_angle(tid, side)
+    return float(np.interp(ang if ang > 0. else 90., [45., 75.], [TURN_DESIRE_DIST_SHALLOW, TURN_DESIRE_DIST]))
 
   def _filter_turns(self, found, v_ego):
     """side roads only with the blinker towards them; remembers the nearest turn on the blinker side (self.turn)"""
@@ -231,7 +242,7 @@ class MapPoi:
       if kind in EXITS:
         if side is None or overtaking:
           continue
-        if (side == "R" and kind == KIND_EXIT_L) or (side == "L" and kind == KIND_EXIT_R):
+        if (side == "R" and kind == KIND_EXIT_L) or (side == "L" and kind in RIGHT_ONLY):
           continue
         if t not in self.exit_seen:
           self.exit_seen.add(t)
@@ -241,7 +252,7 @@ class MapPoi:
       out[t] = (kind, d)
       if side is not None and (kind in EXITS or kind == KIND_T) and -TARGET_MARGIN[kind] < d < TURN_INFO_MAX:
         if self.turn is None or d < self.turn[1]:
-          self.turn = (side, d, self.turn_angle(t, side))
+          self.turn = (side, d, self.desire_dist(t, kind, side))
     return out
 
   def _log(self, v_ego, out):
@@ -346,7 +357,7 @@ class MapPoi:
 
 
 def read_turn():
-  """for the desire helper: ('L' | 'R', distance m, turn angle deg) of the map turn on the blinker side, or None"""
+  """for the desire helper: ('L' | 'R', distance m, desire distance m) of the map turn on the blinker side, or None"""
   try:
     with open(TURN_SHARE_PATH) as f:
       t, side, d, ang = f.read().split()

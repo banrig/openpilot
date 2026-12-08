@@ -1,5 +1,3 @@
-import numpy as np
-
 from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
@@ -15,11 +13,10 @@ LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
 
-# banrig: with the blinker on towards a side road / T-junction the map (map_poi in plannerd) knows is ahead, the blinker
-# means "turn there": no lane change (into the oncoming lane on a two-lane road), and the turn desire only from
-# TURN_DESIRE_DIST before the junction, so the model turns into that road and not into an earlier driveway.
-TURN_DESIRE_DIST = 35.  # m before the junction node (sharp turn, >= 75 deg)
-TURN_DESIRE_DIST_SHALLOW = 50.  # m: a shallow side road (<= 45 deg) is taken earlier and faster
+# banrig: with the blinker on towards a side road / T-junction / roundabout exit the map (map_poi in plannerd) knows
+# is ahead, the blinker means "turn there": no lane change (into the oncoming lane on a two-lane road, or off the
+# ring), and the turn desire only from the distance map_poi gives (35 m sharp .. 50 m shallow, 12 m on a ring),
+# so the model turns into that road and not into an earlier driveway / exit.
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -60,8 +57,7 @@ class DesireHelper:
     self.map_turn = read_turn() if one_blinker else None
     if self.map_turn is not None and self.map_turn[0] != ("L" if carstate.leftBlinker else "R"):
       self.map_turn = None
-    if self.map_turn is not None and self.map_turn[1] > float(np.interp(self.map_turn[2], [45., 75.],
-                                                                          [TURN_DESIRE_DIST_SHALLOW, TURN_DESIRE_DIST])):
+    if self.map_turn is not None and self.map_turn[1] > self.map_turn[2]:
       self.lane_turn_direction = TurnDirection.none     # keep the lane until the junction
     map_turn_ahead = self.map_turn is not None
 
