@@ -11,7 +11,7 @@ from openpilot.sunnypilot.banrig.map_poi import read_shift
 
 MAX_CAMERA_OFFSET = 0.35  # m, the settings' range
 
-# banrig: extra offset from map_poi (plannerd): residential streets without a centre line -0.40 m (keep right, the model
+# banrig: extra offset from map_poi (plannerd): residential streets without a centre line -0.25 m (keep right, the model
 # drives in the middle and cuts corners), roads with a centre line but no right edge line +0.15 m (the model keeps to
 # the verge). Negative = model centre to the right. The filter below blends it in over ~2 s.
 
