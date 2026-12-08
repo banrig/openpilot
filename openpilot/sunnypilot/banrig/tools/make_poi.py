@@ -5,6 +5,7 @@ ang_r/ang_l (per target id): sharpest turn to the right / left in deg (T-junctio
 sig_lat/sig_lon: traffic signals (also signal-controlled crossings)
 kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign,
       4/5/6 side road to the right / left / both (only used with the blinker on; trail EXIT_TRAIL_LEN)
+      7 roundabout exit, seen from the ring (right blinker; trail RING_TRAIL_LEN along the ring)
 usage: python3 make_poi.py in.osm.pbf out.npz
 """
 import math, sys
@@ -14,10 +15,12 @@ import osmium
 DRIVE = {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street", "road",
          "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link"}
 TRAIL_LEN = 450.
-EXIT_TRAIL_LEN = 180.
+EXIT_TRAIL_LEN = 260.
 EXIT_STEP = 30.
 EXIT_SKIP_FROM = {"residential", "living_street", "road"}   # slow streets: the stock turn desire (< 32 km/h) is enough
 EXIT_MIN_TURN, EXIT_MAX_TURN = 35., 165.
+RING_TRAIL_LEN = 60.
+RING_STEP = 8.
 STEP = 20.
 BRG_PROBE = 25.
 T_MIN_TURN = 55.
@@ -115,7 +118,7 @@ def main(src, dst):
   def edge_brg(n, wi, p, step):
     return brg(loc[n], probe(wi, p, step))
 
-  def trail(n, wi, p, step, max_len=TRAIL_LEN, sample=STEP):
+  def trail(n, wi, p, step, max_len=TRAIL_LEN, sample=STEP, ring=False):
     """walk back from target node n along edge (wi,p,step) (step = direction away from n). returns points."""
     pts = []
     d_tot = 0.
@@ -151,7 +154,7 @@ def main(src, dst):
         for ew, ep, es in edges(node):
           if ew == cur_w and es == -cur_s and ep == q:
             continue
-          if ways[ew][3]:
+          if ways[ew][3] != ring:      # stay off the ring (approach trails) / on it (ring exit trails)
             continue
           if not can_go(ew, -es):      # we travel towards node along -es
             continue
@@ -177,6 +180,9 @@ def main(src, dst):
     on_rb = any(ways[wi][3] for wi, _ in lst)
     for wi, p, s in es:
       if ways[wi][3]:
+        # on the ring, arriving at n: an exit leaves here (kind 7, right blinker on the ring)
+        if can_go(wi, -s) and any(not ways[ow_][3] and can_go(ow_, os_) for ow_, op, os_ in es):
+          targets.append((7, n, wi, p, s))
         continue
       if not can_go(wi, -s):       # approach along this edge towards n must be allowed
         continue
@@ -233,11 +239,17 @@ def main(src, dst):
           continue
         targets.append((3, n, wi, p, -s))
         nst += 1
-  print("exits", sum(t[0] >= 4 for t in targets), "targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
+  print("ring exits", sum(t[0] == 7 for t in targets), "exits", sum(4 <= t[0] <= 6 for t in targets), "targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
 
   rows = []
   for tid, (k, n, wi, p, s) in enumerate(targets):
-    for la, lo, b, d in trail(n, wi, p, s, EXIT_TRAIL_LEN, EXIT_STEP) if k >= 4 else trail(n, wi, p, s):
+    if k == 7:
+      tr = trail(n, wi, p, s, RING_TRAIL_LEN, RING_STEP, ring=True)
+    elif k >= 4:
+      tr = trail(n, wi, p, s, EXIT_TRAIL_LEN, EXIT_STEP)
+    else:
+      tr = trail(n, wi, p, s)
+    for la, lo, b, d in tr:
       rows.append((la, lo, b, d, k, tid))
   a = np.array(rows, dtype=np.float64)
   print("points", len(a), flush=True)
