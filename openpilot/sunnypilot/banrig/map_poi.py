@@ -65,7 +65,7 @@ TURN_SHARE_PATH = "/dev/shm/banrig_turn" if os.path.isdir("/dev/shm") else "/tmp
 TURN_SHARE_MAX_AGE = 0.5  # s
 RES_SHARE_PATH = "/dev/shm/banrig_res" if os.path.isdir("/dev/shm") else "/tmp/banrig_res"
 RES_SHARE_MAX_AGE = 1.0   # s
-RES_KEEP_RIGHT = -0.40    # m camera offset in residential streets (negative = model centre to the right)
+RES_KEEP_RIGHT = -0.25    # m camera offset in residential streets (negative = model centre to the right); -0.40 was too much (route 28: 20 of 28 corrections to the left)
 NOEDGE_KEEP_LEFT = 0.15   # m camera offset on a road with a centre line but no right edge line
 NOEDGE_MIN_V = 30. / 3.6
 NOEDGE_P_CENTER = 0.8
