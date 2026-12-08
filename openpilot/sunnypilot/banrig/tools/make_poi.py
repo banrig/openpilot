@@ -2,6 +2,8 @@
 Build banrig map points (roundabout entries, T-junction road ends, stop signs) from an OSM .pbf.
 Output: npz with "trail" points leading to each target: lat, lon, brg (travel direction, deg), dist (m to target), kind, tid.
 ang_r/ang_l (per target id): sharpest turn to the right / left in deg (T-junctions and side roads)
+res_*: points every 20 m along residential (kind 1) / living streets (kind 2) in RESIDENTIAL_REGION, with
+  bearing and oneway (1 forward, -1 backward, 0 both)
 sig_lat/sig_lon: traffic signals (also signal-controlled crossings)
 kind: 1 roundabout entry, 2 T-junction (our road ends, only left/right), 3 stop sign,
       4/5/6 side road to the right / left / both (only used with the blinker on; trail EXIT_TRAIL_LEN)
@@ -17,12 +19,15 @@ DRIVE = {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassified"
 TRAIL_LEN = 450.
 EXIT_TRAIL_LEN = 260.
 EXIT_STEP = 30.
-EXIT_SKIP_FROM = {"residential", "living_street", "road"}   # slow streets: the stock turn desire (< 32 km/h) is enough
+EXIT_SKIP_FROM = {"residential", "living_street", "road"}   # slow streets: the stock turn desire (< 32 km/h) is enough ...
+RESIDENTIAL_REGION = (47.72, 16.95, 48.88, 18.25)            # ... except around Trnava region (home area): all streets
 EXIT_MIN_TURN, EXIT_MAX_TURN = 35., 165.
 RING_TRAIL_LEN = 60.
 RING_STEP = 8.
 STEP = 20.
 BRG_PROBE = 25.
+ANG_PROBE_FAR = 45.
+RES_STEP = 20.
 T_MIN_TURN = 55.
 R = 6371000.
 
@@ -191,23 +196,29 @@ def main(src, dst):
         continue
       a_in = (edge_brg(n, wi, p, s) + 180.) % 360.   # travel direction arriving at n
       outs = []
+      outs_ang = []   # how sharp the turn really is: the side road may start shallow and bend (Sered, route 22)
       for ow_, op, os_ in es:
         if ow_ == wi and os_ == s and op == p:
           continue
         if not can_go(ow_, os_):
           continue
-        outs.append(adiff(edge_brg(n, ow_, op, os_), a_in))
+        t25 = adiff(edge_brg(n, ow_, op, os_), a_in)
+        t_far = adiff(brg(loc[n], probe(ow_, op, os_, ANG_PROBE_FAR)), a_in)
+        outs.append(t25)
+        outs_ang.append(t_far if (t_far * t25 > 0 and abs(t_far) > abs(t25)) else t25)
       if not outs:
         continue
-      rights = [t for t in outs if EXIT_MIN_TURN <= t <= EXIT_MAX_TURN]
-      lefts = [-t for t in outs if -EXIT_MAX_TURN <= t <= -EXIT_MIN_TURN]
+      rights = [a for t, a in zip(outs, outs_ang) if EXIT_MIN_TURN <= t <= EXIT_MAX_TURN]
+      lefts = [-a for t, a in zip(outs, outs_ang) if -EXIT_MAX_TURN <= t <= -EXIT_MIN_TURN]
       angs = (max(rights) if rights else 0., max(lefts) if lefts else 0.)   # sharpest turn on each side
       if min(abs(t) for t in outs) >= T_MIN_TURN:
         targets.append((2, n, wi, p, s))
         tang[len(targets) - 1] = angs
       right = any(EXIT_MIN_TURN <= t <= EXIT_MAX_TURN for t in outs)
       left = any(-EXIT_MAX_TURN <= t <= -EXIT_MIN_TURN for t in outs)
-      if (right or left) and ways[wi][4] not in EXIT_SKIP_FROM:
+      la_, lo_ = loc[n]
+      in_region = RESIDENTIAL_REGION[0] <= la_ <= RESIDENTIAL_REGION[2] and RESIDENTIAL_REGION[1] <= lo_ <= RESIDENTIAL_REGION[3]
+      if (right or left) and (ways[wi][4] not in EXIT_SKIP_FROM or in_region):
         targets.append((6 if (right and left) else (4 if right else 5), n, wi, p, s))
         tang[len(targets) - 1] = angs
   # stop signs
@@ -241,6 +252,26 @@ def main(src, dst):
         nst += 1
   print("ring exits", sum(t[0] == 7 for t in targets), "exits", sum(4 <= t[0] <= 6 for t in targets), "targets", len(targets), "rb", sum(t[0] == 1 for t in targets), "T", sum(t[0] == 2 for t in targets), "stop", nst, flush=True)
 
+  # residential streets / living streets in the region: points along them (speed cap while driving there)
+  res = []
+  for nodes, coords, oneway, rb, hw in ways:
+    if hw not in ("residential", "living_street"):
+      continue
+    if not any(RESIDENTIAL_REGION[0] <= c[0] <= RESIDENTIAL_REGION[2] and RESIDENTIAL_REGION[1] <= c[1] <= RESIDENTIAL_REGION[3]
+               for c in coords[::max(1, len(coords) // 4)]):
+      continue
+    acc, nxt = 0., 0.
+    for a, b in zip(coords[:-1], coords[1:]):
+      seg = dist(a, b)
+      bb = brg(a, b)
+      while seg > 0 and acc + seg >= nxt:
+        f = (nxt - acc) / seg
+        res.append((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, bb, 1 if hw == "residential" else 2, oneway))
+        nxt += RES_STEP
+      acc += seg
+  res = np.array(res, dtype=np.float64) if res else np.zeros((0, 5))
+  print("residential points", len(res), flush=True)
+
   rows = []
   for tid, (k, n, wi, p, s) in enumerate(targets):
     if k == 7:
@@ -256,6 +287,8 @@ def main(src, dst):
   np.savez_compressed(dst, lat=a[:, 0].astype(np.float32), lon=a[:, 1].astype(np.float32), brg=a[:, 2].astype(np.int16),
                       dist=a[:, 3].astype(np.uint16), kind=a[:, 4].astype(np.uint8), tid=a[:, 5].astype(np.int32),
                       sig_lat=np.array([x[0] for x in h.signals], np.float32), sig_lon=np.array([x[1] for x in h.signals], np.float32),
+                      res_lat=res[:, 0].astype(np.float32), res_lon=res[:, 1].astype(np.float32), res_brg=res[:, 2].astype(np.int16),
+                      res_kind=res[:, 3].astype(np.uint8), res_ow=res[:, 4].astype(np.int8),
                       ang_r=np.array([tang.get(i, (0, 0))[0] for i in range(len(targets))], np.uint8),
                       ang_l=np.array([tang.get(i, (0, 0))[1] for i in range(len(targets))], np.uint8),
                       tlat=np.array([loc[t[1]][0] for t in targets], np.float64), tlon=np.array([loc[t[1]][1] for t in targets], np.float64))
