@@ -7,14 +7,13 @@ See the LICENSE.md file in the root directory for more details.
 import numpy as np
 
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
-from openpilot.sunnypilot.banrig.map_poi import read_res
+from openpilot.sunnypilot.banrig.map_poi import read_shift
 
 MAX_CAMERA_OFFSET = 0.35  # m, the settings' range
 
-# banrig: narrow two-way streets without a centre line (residential, from the map): the model takes the whole road as
-# its lane and drives in the middle, cutting the corners at turns. Keep RES_KEEP_RIGHT m to the right there (a negative
-# offset moves the model's centre to the right); the filter below blends it in over ~2 s.
-RES_KEEP_RIGHT = -0.40    # m
+# banrig: extra offset from map_poi (plannerd): residential streets without a centre line -0.40 m (keep right, the model
+# drives in the middle and cuts corners), roads with a centre line but no right edge line +0.15 m (the model keeps to
+# the verge). Negative = model centre to the right. The filter below blends it in over ~2 s.
 
 
 class CameraOffsetHelper:
@@ -50,7 +49,7 @@ class CameraOffsetHelper:
     self.set_offset(offset)
 
   def update(self, model_transform_main, model_transform_extra, sm, main_wide_camera):
-    target = self.camera_offset + (RES_KEEP_RIGHT if read_res() else 0.)
+    target = self.camera_offset + read_shift()
     k = 0.25 if abs(target - self.actual_camera_offset) > 0.1 else 0.1   # runs at 4 Hz: ~2 s for the street shift
     self.actual_camera_offset = ((1. - k) * self.actual_camera_offset) + (k * target)
     dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]

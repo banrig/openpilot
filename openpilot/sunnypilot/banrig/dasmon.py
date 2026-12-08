@@ -42,6 +42,15 @@ def decode_das_control(dat: bytes):
   return (v >> 16) & 0x3, (v >> 12) & 0xf     # aebEvent, accState
 
 
+def decode_curve_info(v2: int, v: int):
+  """Tesla curve speed info (logging only, to learn if the DAS still computes it while comma drives):
+  0x389 DAS_accSpeedLimit 0|10 x0.4 mph (1023 SNA, 0 none) -> km/h, 0x39B DAS_csaState 35|2, DAS_fleetSpeedState 40|2,
+  DAS_autopilotHandsOnState 42|4"""
+  lim = v2 & 0x3ff
+  lim_kph = -1 if lim == 1023 else round(lim * 0.4 * 1.609344)
+  return lim_kph, (v >> 35) & 0x3, (v >> 40) & 0x3, (v >> 42) & 0xf
+
+
 def decode_das_status2(dat: bytes):
   v = int.from_bytes(dat, "little")
   return (v >> 26) & 0x1f, (v >> 48) & 0xf    # ACC_report, longCollisionWarning
@@ -60,6 +69,10 @@ class DasMonitor:
     self.share_last = 0.
     self.road_seen = False
     self.tap = TapDetector()
+    self.v2_raw = 0
+    self.st_raw = 0
+    self.curve_last = None
+    self.curve_t = 0.
 
   def _nav(self, address, dat):
     prev = self.nav_last.get(address)
@@ -81,8 +94,10 @@ class DasMonitor:
           self.road_seen = True
         elif address == DAS_STATUS2 and len(dat) == 8 and src in DAS_BUSES:
           self.report, self.lcw = decode_das_status2(dat)
+          self.v2_raw = int.from_bytes(dat, "little")
         elif address == DAS_STATUS and len(dat) == 8 and src in DAS_BUSES:
           self.status = decode_das_status(dat)
+          self.st_raw = int.from_bytes(dat, "little")
         elif address == DAS_CONTROL and len(dat) == 8 and src == 2:
           self.ctrl = decode_das_control(dat)
 
@@ -94,6 +109,15 @@ class DasMonitor:
       except Exception:
         pass
       self.share_last = now
+
+    curve = decode_curve_info(self.v2_raw, self.st_raw) + (self.report,)
+    if curve != self.curve_last and now - self.curve_t > 0.5:
+      try:
+        cloudlog.event("banrig_csa", error=True, acc_speed_limit_kph=curve[0], csa_state=curve[1], fleet_speed_state=curve[2],
+                       hands_on_state=curve[3], acc_report=curve[4])
+      except Exception:
+        pass
+      self.curve_last, self.curve_t = curve, now
 
     stop_bucket = self.stop if self.stop >= 127. else round(self.stop / 5.) * 5
     urgent = (self.status[3], self.status[4], self.ctrl[0], self.lcw)

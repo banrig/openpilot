@@ -26,16 +26,17 @@ from openpilot.common.swaglog import cloudlog
 
 POI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "poi_sk.npz")
 
-KIND_RB, KIND_T, KIND_STOP, KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT, KIND_BEND = 1, 2, 3, 4, 5, 6, 7, 8
+KIND_RB, KIND_T, KIND_STOP, KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT, KIND_BEND, KIND_CURVE = 1, 2, 3, 4, 5, 6, 7, 8, 9
 EXITS = (KIND_EXIT_R, KIND_EXIT_L, KIND_EXIT_LR, KIND_RING_EXIT)
 RIGHT_ONLY = (KIND_EXIT_R, KIND_RING_EXIT)
 TARGET_SPEED = {KIND_RB: 35. / 3.6, KIND_T: 20. / 3.6, KIND_STOP: 25. / 3.6,
                 KIND_EXIT_R: 22. / 3.6, KIND_EXIT_L: 22. / 3.6, KIND_EXIT_LR: 22. / 3.6, KIND_RING_EXIT: 30. / 3.6,
-                KIND_BEND: 20. / 3.6}
+                KIND_BEND: 20. / 3.6, KIND_CURVE: 60. / 3.6}
 TARGET_MARGIN = {KIND_RB: 6., KIND_T: 8., KIND_STOP: 2., KIND_EXIT_R: 12., KIND_EXIT_L: 12., KIND_EXIT_LR: 12., KIND_RING_EXIT: 3.,
-                 KIND_BEND: 8.}  # m before the OSM node
+                 KIND_BEND: 8., KIND_CURVE: 25.}   # curve: the speed is reached ~25 m before the apex  # m before the OSM node
 NAMES = {KIND_RB: "roundabout", KIND_T: "t_junction", KIND_STOP: "stop", KIND_EXIT_R: "exit_r", KIND_EXIT_L: "exit_l",
-         KIND_EXIT_LR: "exit_lr", KIND_RING_EXIT: "ring_exit", KIND_BEND: "bend"}
+         KIND_EXIT_LR: "exit_lr", KIND_RING_EXIT: "ring_exit", KIND_BEND: "bend",
+         KIND_CURVE: "curve"}
 
 # side roads (kinds 4-6) only count with the blinker on towards them: slow down for the turn, and tell the desire
 # helper (modeld) where the turn is, so an early blinker is not a lane change and the turn is planned into the right road
@@ -64,6 +65,14 @@ TURN_SHARE_PATH = "/dev/shm/banrig_turn" if os.path.isdir("/dev/shm") else "/tmp
 TURN_SHARE_MAX_AGE = 0.5  # s
 RES_SHARE_PATH = "/dev/shm/banrig_res" if os.path.isdir("/dev/shm") else "/tmp/banrig_res"
 RES_SHARE_MAX_AGE = 1.0   # s
+RES_KEEP_RIGHT = -0.40    # m camera offset in residential streets (negative = model centre to the right)
+NOEDGE_KEEP_LEFT = 0.15   # m camera offset on a road with a centre line but no right edge line
+NOEDGE_MIN_V = 30. / 3.6
+NOEDGE_P_CENTER = 0.8
+NOEDGE_P_RIGHT_ON = 0.4
+NOEDGE_P_RIGHT_OFF = 0.6
+NOEDGE_ON_T = 2.0         # s
+NOEDGE_OFF_T = 1.5        # s
 EXIT_MAX_NEED = -1.6      # m/s^2: blinker on too late for a comfortable slow-down -> leave that turn to the driver
 OVERTAKE_SPEED = 60. / 3.6   # route 23: a village left turn at 41-50 km/h behind a car was taken for overtaking
 TURN_INFO_MAX = 260.      # m: a turn further ahead does not block a lane change (T-junction at the end of a long road)
@@ -117,6 +126,7 @@ class MapPoi:
         self.res_ow = d["res_ow"][ordr]
         self.res_keys = _key(self.res_lat, self.res_lon)
         self.res_ok = len(self.res_lat) > 0
+      self.tspd = d["tspd"].astype(np.float32) if "tspd" in d else None
       self.ang_r = d["ang_r"].astype(np.float32)
       self.ang_l = d["ang_l"].astype(np.float32)
       self.sig_lat = d["sig_lat"].astype(np.float64)
@@ -132,6 +142,8 @@ class MapPoi:
     self.res_on_t = 0.
     self.res_off_t = 0.
     self.res_over = False      # gas pressed on this residential street
+    self.noedge = False        # centre line sure, right edge line missing
+    self.noedge_t = 0.
     self.blinker = None
     self.lead_d = None
     self.turn = None
@@ -272,6 +284,11 @@ class MapPoi:
       gps_key = 'gpsLocationExternal' if 'gpsLocationExternal' in sm.data else 'gpsLocation'
       cs = sm['carState']
       lead = sm['radarState'].leadOne
+      try:
+        probs = sm['modelV2'].laneLineProbs
+        self._update_noedge(cs.vEgo, probs[1], probs[2], cs.leftBlinker or cs.rightBlinker)
+      except Exception:
+        self.noedge = False
       return self.update(sm[gps_key], sm.alive[gps_key], v_ego, v_cruise, cs.gasPressed, engaged,
                          left_blinker=cs.leftBlinker, right_blinker=cs.rightBlinker,
                          lead_d=lead.dRel if lead.present else None)
@@ -282,6 +299,20 @@ class MapPoi:
         self.err_t = now
         cloudlog.exception("banrig_mappoi_error")
       return None
+
+  def _update_noedge(self, v_ego, p_center, p_right, blinker):
+    """road with a sure centre line but no right edge line (often at night / wet): the model guesses the right edge
+    too far out and keeps the car near the verge (route 26, Salgocka - Puste Sady: 80 corrections to the left)"""
+    cond_on = v_ego > NOEDGE_MIN_V and p_center > NOEDGE_P_CENTER and p_right < NOEDGE_P_RIGHT_ON and not blinker
+    cond_off = v_ego < NOEDGE_MIN_V - 2. or p_center < NOEDGE_P_CENTER - 0.2 or p_right > NOEDGE_P_RIGHT_OFF or blinker
+    if not self.noedge:
+      self.noedge_t = self.noedge_t + self.dt if cond_on else 0.
+      if self.noedge_t >= NOEDGE_ON_T:
+        self.noedge, self.noedge_t = True, 0.
+    else:
+      self.noedge_t = self.noedge_t + self.dt if cond_off else 0.
+      if self.noedge_t >= NOEDGE_OFF_T:
+        self.noedge, self.noedge_t = False, 0.
 
   def update(self, gps, gps_ok, v_ego, v_cruise, gas_pressed, engaged, now=None, left_blinker=False, right_blinker=False,
              lead_d=None):
@@ -305,7 +336,7 @@ class MapPoi:
     try:
       tmp = RES_SHARE_PATH + ".tmp"
       with open(tmp, "w") as f:
-        f.write(f"{time.monotonic():.3f} {self.res_kind_now}")
+        f.write(f"{time.monotonic():.3f} {self.res_kind_now} {int(self.noedge)}")
       os.replace(tmp, RES_SHARE_PATH)
     except Exception:
       pass
@@ -330,6 +361,8 @@ class MapPoi:
 
   def vt(self, tid, kind):
     """target speed; for a turn (side road / T-junction with the blinker towards it) by the turn angle"""
+    if kind == KIND_CURVE and self.tspd is not None:   # main-road curve: sqrt(2 m/s^2 * radius) from make_poi
+      return float(self.tspd[tid]) / 3.6
     if kind == KIND_BEND:            # sharp bend of the road itself (no junction): always, by its angle
       ang = max(self.turn_angle(tid, "R"), self.turn_angle(tid, "L"))
       return float(np.interp(ang, BEND_ANGLE_BP, BEND_SPEED_V)) if ang > 0. else TARGET_SPEED[kind]
@@ -489,13 +522,15 @@ def read_turn():
     return None
 
 
-def read_res():
-  """for modeld (camera offset): residential street kind we drive on (1 street, 2 living street), 0 = none"""
+def read_shift():
+  """for modeld: extra camera offset (m): keep right in residential streets, a bit left on roads without an edge line"""
   try:
     with open(RES_SHARE_PATH) as f:
-      t, kind = f.read().split()
+      t, kind, noedge = f.read().split()
     if time.monotonic() - float(t) > RES_SHARE_MAX_AGE:
-      return 0
-    return int(kind)
+      return 0.
+    if int(kind):
+      return RES_KEEP_RIGHT
+    return NOEDGE_KEEP_LEFT if int(noedge) else 0.
   except Exception:
-    return 0
+    return 0.
