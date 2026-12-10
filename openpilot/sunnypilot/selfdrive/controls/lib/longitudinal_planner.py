@@ -69,6 +69,7 @@ class LongitudinalPlannerSP:
     self.sla = self._sla_owner(not CP_SP.pcmCruiseSpeed)
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
+    self.village_brake = False
     self.e2e_alerts_helper = E2EAlertsHelper()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
 
@@ -121,6 +122,16 @@ class LongitudinalPlannerSP:
     self.source = min(targets, key=lambda k: targets[k][0])
     v_target, a_target = targets[self.source]
 
+    # banrig: a village entry ahead (the resolver anticipates it, distance > 0) brakes at the curve budget,
+    # not the gentle A_CRUISE_MIN coast, and keeps doing so past the sign until the car is down to the limit
+    if self.source == LongitudinalPlanSource.speedLimitAssist:
+      if self.resolver.distance > 0. and 0. < self.resolver.speed_limit <= 55. / 3.6:
+        self.village_brake = True
+      elif v_ego <= self.sla.output_v_target + 1.:
+        self.village_brake = False
+    else:
+      self.village_brake = False
+
     # The pair returned here becomes the MPC seed (set_cur_state pins stage 0 to it), and a
     # single NaN in the seed poisons HPIPM's memory past acados_reset: every solve after it
     # fails, the plan stays at zero and the car never resumes. No source may reach the
@@ -152,7 +163,7 @@ class LongitudinalPlannerSP:
     lowering v_cruise, planned on its own budget: while it is the target, rebuild the candidate from
     it with that budget as the floor. Its a_target is not a plan to take (the map passes a_ego through).
     Positive accel is released faster than brake is built, and never past one cruise step below zero."""
-    if self.source not in SCC_SOURCES:
+    if self.source not in SCC_SOURCES and not self.village_brake:
       return a_cruise
     j = op_long_cruise_jerk(self.v_ego) * DT_MDL
     a_limiter = np.clip(self.output_v_target - self.v_ego, -OP_LONG_A_BUDGET, ACCEL_MAX)
