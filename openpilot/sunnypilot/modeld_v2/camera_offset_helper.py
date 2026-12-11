@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import numpy as np
 
+from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 
 MAX_CAMERA_OFFSET = 0.35  # m, the settings' range
@@ -18,12 +19,28 @@ MAX_CAMERA_OFFSET = 0.35  # m, the settings' range
 # SETTLED of it, it is the setting: 1 mm is a third of a pixel at the horizon.
 SETTLED = 1e-3
 
+# banrig: outside villages on roads with a centre line but no right edge line, the model keeps to the verge (right
+# wheels on the edge, Tesla's lane-departure chime). Centre line sure and right line not seen for NO_EDGE_ON s at
+# speed: move the model's centre NO_EDGE_SHIFT m to the left; the right line back for NO_EDGE_OFF s, or slow
+# (villages), takes it away. The filter in update() blends it in over a few seconds. Positive = left.
+NO_EDGE_SHIFT = 0.15     # m
+NO_EDGE_ON = 2.0         # s
+NO_EDGE_OFF = 1.5        # s
+NO_EDGE_CENTRE = 0.8     # centre (left) line probability
+NO_EDGE_RIGHT_ON = 0.4   # right line probability below this: not seen
+NO_EDGE_RIGHT_OFF = 0.6  # right line probability above this: seen again
+NO_EDGE_V_ON = 45. / 3.6   # m/s, outside villages
+NO_EDGE_V_OFF = 35. / 3.6  # m/s
+
 
 class CameraOffsetHelper:
   def __init__(self):
     self.camera_offset = 0.0
     self.actual_camera_offset = 0.0
     self._started = False
+    self.edge_shift = 0.0
+    self._no_edge_t = 0.
+    self._edge_t = 0.
 
   @staticmethod
   def get_v_horizon(intrinsics, rpy_calib):
@@ -56,10 +73,31 @@ class CameraOffsetHelper:
       params.put("CameraOffset", offset)
     self.set_offset(offset)
 
+  def update_no_edge(self, lane_line_probs, v_ego: float, dt: float) -> None:
+    """Fed with every model output (laneLineProbs: left-left, left, right, right-right)."""
+    if len(lane_line_probs) < 3:
+      return
+    centre, right = float(lane_line_probs[1]), float(lane_line_probs[2])
+    if self.edge_shift == 0.:
+      no_edge = centre > NO_EDGE_CENTRE and right < NO_EDGE_RIGHT_ON and v_ego > NO_EDGE_V_ON
+      self._no_edge_t = self._no_edge_t + dt if no_edge else 0.
+      if self._no_edge_t >= NO_EDGE_ON:
+        self.edge_shift, self._edge_t = NO_EDGE_SHIFT, 0.
+        cloudlog.warning(f"banrig no-edge shift on: centre {centre:.2f} right {right:.2f} v {v_ego * 3.6:.0f}")
+    else:
+      if v_ego < NO_EDGE_V_OFF:
+        self._edge_t = NO_EDGE_OFF
+      else:
+        self._edge_t = self._edge_t + dt if right > NO_EDGE_RIGHT_OFF else 0.
+      if self._edge_t >= NO_EDGE_OFF:
+        self.edge_shift, self._no_edge_t = 0., 0.
+        cloudlog.warning(f"banrig no-edge shift off: right {right:.2f} v {v_ego * 3.6:.0f}")
+
   def update(self, model_transform_main, model_transform_extra, sm, main_wide_camera, extra_wide_camera=True):
-    self.actual_camera_offset = (0.9 * self.actual_camera_offset) + (0.1 * self.camera_offset)
-    if abs(self.actual_camera_offset - self.camera_offset) < SETTLED:
-      self.actual_camera_offset = self.camera_offset
+    target = self.camera_offset + self.edge_shift
+    self.actual_camera_offset = (0.9 * self.actual_camera_offset) + (0.1 * target)
+    if abs(self.actual_camera_offset - target) < SETTLED:
+      self.actual_camera_offset = target
     dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
     height = sm["extrinsicsCalibration"].height[0] if sm['extrinsicsCalibration'].height else 1.22
     rpy_calib = sm['extrinsicsCalibration'].rpyCalib

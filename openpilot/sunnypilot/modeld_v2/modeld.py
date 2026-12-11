@@ -521,6 +521,10 @@ def main(demo=False):
       action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                            settings.blendful_callback(model_output, v_ego, desire, DH.lane_change_state))
       settings.smooth_curvature(action, prev_action, big_lat_smooth)
+      try:
+        settings.camera_offset.update_no_edge(model_output['lane_lines_prob'][0, 1::2], v_ego, DT_MDL)
+      except Exception:
+        cloudlog.exception("banrig no-edge shift failed")
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
