@@ -22,6 +22,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_memory import 
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 MEM_HOLD = 120.  # m, banrig: hold a remembered village sign this far past its position until the car reads it
+# banrig: a 30 km/h zone is cruised at 40 km/h (other limits keep the configured offset)
+ZONE30 = 30. * CV.KPH_TO_MS
+ZONE30_TARGET = 40. * CV.KPH_TO_MS
+ZONE30_TOL = 1.5 * CV.KPH_TO_MS
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
 
@@ -122,6 +126,11 @@ class SpeedLimitResolver:
       self.is_metric = self.params.get_bool("IsMetric")
       self.offset_type = self.params.get("SpeedLimitOffsetType", return_default=True)
       self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
+
+  def _zone30_offset(self, offset: float) -> float:
+    if self.offset_type != OffsetType.off and abs(self.speed_limit - ZONE30) < ZONE30_TOL:
+      return max(offset, ZONE30_TARGET - self.speed_limit)
+    return offset
 
   def _get_speed_limit_offset(self) -> float:
     if self.offset_type == OffsetType.off:
@@ -280,7 +289,7 @@ class SpeedLimitResolver:
     self.update_params()
 
     self.speed_limit, self.distance, self.source = self._resolve_limit_sources(sm)
-    self.speed_limit_offset = self._get_speed_limit_offset()
+    self.speed_limit_offset = self._zone30_offset(self._get_speed_limit_offset())
 
     self.update_speed_limit_states()
 
