@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Stop sign detector in SHADOW mode: it only writes to the log, it never brakes or steers.
+
+What it does, about once a second while onroad (twice a second once a sign was seen):
+  - takes the narrow road camera frame (right-hand part of the picture, where Slovak STOP signs stand),
+  - runs YOLOX-Nano (COCO class 11 = stop sign) on the comma's CPU at low priority,
+  - estimates the distance to the sign from the height of its box (sign height SIGN_H, camera focal length),
+  - writes one line per detection to the qlog (errorLogMessage, so it reaches connect with the qlogs),
+  - when the car then comes to a standstill within STOP_WINDOW metres, writes where it stopped relative to the sign
+    (odometry from carState.vEgo), e.g. "stopped 2.4 m before the sign" or "4.1 m past the sign".
+
+Nothing here is read by the planner or controls. If anything fails (no onnxruntime, no camera, an exception) it logs
+once and goes idle, so openpilot is never affected. Log lines start with "stopsign_shadow:".
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from openpilot.common.swaglog import cloudlog
+
+MODEL_PATH = Path(__file__).parent / "yolox_nano.onnx"  # Megvii YOLOX-Nano (Apache-2.0), COCO classes
+EXTRA_LIB = "/data/stopsign_pylib"  # onnxruntime is installed here (survives AGNOS updates)
+INPUT = 416
+STOP_CLASS = 11  # COCO "stop sign"
+MIN_SCORE = 0.35
+SIGN_H = 0.70  # m: STOP sign height assumed for the distance estimate (Slovak standard sizes are 0.6-0.9 m)
+STOP_WINDOW = 60.0  # m: a standstill this soon after the last sign counts as stopping for it
+PERIOD_IDLE = 1.0  # s between checks
+PERIOD_SIGN = 0.5  # s between checks while a sign is near
+MIN_V = 1.0  # m/s: no checks while standing still
+# crop of the frame (fractions of width/height): the right-hand two thirds, the middle band
+CROP_X = (0.40, 1.00)
+CROP_Y = (0.20, 0.78)
+
+
+def log(kind: str, **kw) -> None:
+  # errorLogMessage is kept in the qlog (decimation 1), so these lines reach comma connect without full logs
+  cloudlog.error("stopsign_shadow: " + json.dumps({"kind": kind, **kw}, separators=(",", ":")))
+
+
+def load_onnxruntime():
+  if EXTRA_LIB not in sys.path:
+    sys.path.append(EXTRA_LIB)  # appended: the system numpy etc. stay first
+  try:
+    import onnxruntime as ort
+    return ort
+  except ImportError:
+    pass
+  log("install", status="onnxruntime missing, installing to " + EXTRA_LIB)
+  cmds = [[sys.executable, "-m", "pip", "install", "--quiet", "--target", EXTRA_LIB, "onnxruntime"],
+          ["uv", "pip", "install", "--quiet", "--python", sys.executable, "--target", EXTRA_LIB, "onnxruntime"]]
+  for cmd in cmds:
+    try:
+      r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+      if r.returncode == 0:
+        break
+      log("install", status="failed", cmd=cmd[0:3], err=r.stderr[-300:])
+    except Exception as e:
+      log("install", status="failed", cmd=cmd[0:3], err=str(e)[-300:])
+  try:
+    import importlib
+    importlib.invalidate_caches()
+    import onnxruntime as ort
+    log("install", status="ok", version=ort.__version__)
+    return ort
+  except ImportError as e:
+    log("install", status="unavailable", err=str(e)[-300:])
+    return None
+
+
+def _grids(size: int):
+  g, s = [], []
+  for st in (8, 16, 32):
+    n = size // st
+    yv, xv = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+    g.append(np.stack((xv, yv), 2).reshape(-1, 2))
+    s.append(np.full((n * n, 1), st))
+  return np.concatenate(g).astype(np.float32), np.concatenate(s).astype(np.float32)
+
+
+class Detector:
+  def __init__(self, ort):
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    self.sess = ort.InferenceSession(str(MODEL_PATH), opts, providers=["CPUExecutionProvider"])
+    self.inp = self.sess.get_inputs()[0].name
+    self.grid, self.stride = _grids(INPUT)
+
+  def detect(self, rgb: np.ndarray):
+    """rgb (h, w, 3) uint8 with h, w <= INPUT -> (score, cx, cy, w, h) of the best stop sign in rgb pixels, or None."""
+    h, w = rgb.shape[:2]
+    img = np.full((INPUT, INPUT, 3), 114, np.uint8)
+    img[:h, :w] = rgb
+    x = np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1)[None]).astype(np.float32)  # BGR, as YOLOX expects
+    p = self.sess.run(None, {self.inp: x})[0][0]
+    score = p[:, 4] * p[:, 5 + STOP_CLASS]
+    i = int(score.argmax())
+    if score[i] < MIN_SCORE:
+      return None
+    cx, cy = (p[i, :2] + self.grid[i]) * self.stride[i]
+    bw, bh = np.exp(p[i, 2:4]) * self.stride[i]
+    return float(score[i]), float(cx), float(cy), float(bw), float(bh)
+
+
+def crop_rgb(buf):
+  """NV12 VisionBuf -> RGB of the crop, downscaled by an integer step to fit INPUT; also returns (x0, y0, step)."""
+  W, H, stride, uvo = buf.width, buf.height, buf.stride, buf.uv_offset
+  data = np.frombuffer(buf.data, dtype=np.uint8)
+  x0, x1 = int(W * CROP_X[0]) & ~1, int(W * CROP_X[1]) & ~1
+  y0, y1 = int(H * CROP_Y[0]) & ~1, int(H * CROP_Y[1]) & ~1
+  step = 2
+  while (x1 - x0) / step > INPUT or (y1 - y0) / step > INPUT:
+    step += 2
+  y = data[:H * stride].reshape(H, stride)[y0:y1:step, x0:x1:step].astype(np.float32)
+  uv = data[uvo:uvo + (H // 2) * stride].reshape(H // 2, stride)
+  hs = step // 2
+  u = uv[y0 // 2:y1 // 2:hs, x0:x1:step].astype(np.float32)  # interleaved U,V: even columns U
+  v = uv[y0 // 2:y1 // 2:hs, x0 + 1:x1 + 1:step].astype(np.float32)
+  n_h, n_w = min(y.shape[0], u.shape[0]), min(y.shape[1], u.shape[1], v.shape[1])
+  y, u, v = (y[:n_h, :n_w] - 16.0) * 1.164, u[:n_h, :n_w] - 128.0, v[:n_h, :n_w] - 128.0
+  rgb = np.stack((y + 1.596 * v, y - 0.392 * u - 0.813 * v, y + 2.017 * u), -1)
+  return np.clip(rgb, 0, 255).astype(np.uint8), (x0, y0, step)
+
+
+def focal_length(W: int) -> float:
+  try:
+    from openpilot.common.transformations.camera import DEVICE_CAMERAS
+    for cfg in DEVICE_CAMERAS.values():
+      if cfg.narrow_road.width == W:
+        return float(cfg.narrow_road.focal_length)
+  except Exception:
+    pass
+  return 1141.5 if W == 1344 else 2648.0 * W / 1928.0
+
+
+def main() -> None:
+  try:
+    os.nice(19)  # below everything openpilot runs
+  except OSError:
+    pass
+  ort = load_onnxruntime()
+  if ort is None:
+    while True:
+      time.sleep(60)  # stay idle; the manager would otherwise restart us in a loop
+
+  import openpilot.cereal.messaging as messaging
+  from msgq.visionipc import VisionIpcClient
+  from openpilot.cereal.visionipc import VisionStreamType
+
+  det = Detector(ort)
+  sm = messaging.SubMaster(["carState", "selfdriveState"])
+  client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD, True)
+  while not client.connect(False):
+    time.sleep(0.2)
+  f = None
+  log("start", model=MODEL_PATH.name, sign_h=SIGN_H, crop_x=CROP_X, crop_y=CROP_Y)
+
+  odo, last_t = 0.0, time.monotonic()
+  last_sign = None  # (odo at detection, estimated distance m, wall time)
+  stopped = False
+  next_check = 0.0
+  n_checks, busy = 0, 0.0
+  while True:
+    sm.update(0)
+    now = time.monotonic()
+    v = max(sm["carState"].vEgo, 0.0)
+    odo += v * (now - last_t)
+    last_t = now
+
+    # standstill after a sign: where did we stop relative to it?
+    if v < 0.1 and not stopped:
+      stopped = True
+      if last_sign is not None and odo - last_sign[0] < STOP_WINDOW:
+        rem = last_sign[1] - (odo - last_sign[0])  # >0: stopped before the sign
+        log("stop", before_sign_m=round(rem, 1), engaged=bool(sm["selfdriveState"].enabled),
+            since_seen_s=round(time.time() - last_sign[2], 1))  # noqa: TID251
+        last_sign = None
+    elif v > 0.5:
+      stopped = False
+    if last_sign is not None and odo - last_sign[0] > STOP_WINDOW:
+      last_sign = None
+
+    if v < MIN_V or now < next_check:
+      time.sleep(0.05)
+      continue
+    buf = client.recv(timeout_ms=100)
+    if buf is None:
+      continue
+    if f is None:
+      f = focal_length(buf.width)
+    t0 = time.monotonic()
+    rgb, (x0, y0, step) = crop_rgb(buf)
+    hit = det.detect(rgb)
+    busy += time.monotonic() - t0
+    n_checks += 1
+    near = last_sign is not None
+    next_check = now + (PERIOD_SIGN if (hit or near) else PERIOD_IDLE)
+    if hit:
+      score, cx, cy, bw, bh = hit
+      h_px = bh * step  # box height in full-resolution pixels
+      dist = f * SIGN_H / max(h_px, 1.0)
+      last_sign = (odo, dist, time.time())  # noqa: TID251
+      log("sign", score=round(score, 2), dist_m=round(dist, 1), box_h_px=round(h_px, 1),
+          x_px=round(x0 + cx * step), y_px=round(y0 + cy * step), v_kph=round(v * 3.6, 1),
+          engaged=bool(sm["selfdriveState"].enabled))
+    if n_checks % 300 == 0:
+      log("load", checks=n_checks, avg_ms=round(1000 * busy / n_checks))
+
+
+if __name__ == "__main__":
+  try:
+    main()
+  except Exception:
+    cloudlog.exception("stopsign_shadow: crashed, going idle")
+    while True:
+      time.sleep(60)
