@@ -181,7 +181,7 @@ def focal_length(W: int) -> float:
   return 1141.5 if W == 1344 else 2648.0 * W / 1928.0
 
 
-def main() -> None:
+def _main() -> None:
   try:
     os.nice(19)  # below everything openpilot runs
   except OSError:
@@ -242,7 +242,7 @@ def main() -> None:
         plan["hold"] = True
         log("hold", vs_plan_m=round(plan["target_odo"] - odo, 1))
     if plan is not None and plan["live"] and now - last_pub > 0.05:
-      msg = messaging.new_message("customReservedRawData0")
+      msg = messaging.new_message(None, valid=True)  # a Data field: set it, do not init() it
       msg.customReservedRawData0 = json.dumps({"dist": round(plan["target_odo"] - odo, 2), "hold": plan["hold"]}).encode()
       pm.send("customReservedRawData0", msg)
       last_pub = now
@@ -329,10 +329,17 @@ def main() -> None:
     if n_checks % 300 == 0:
       log("load", checks=n_checks, avg_ms=round(1000 * busy / n_checks))
 
-if __name__ == "__main__":
+
+def main() -> None:
+  # The manager watches this process: if it exits, openpilot shows "process not running" and disengages.
+  # So it never exits: any error is logged once and the detector goes idle for the rest of the drive.
   try:
-    main()
+    _main()
   except Exception:
     cloudlog.exception("stopsign_shadow: crashed, going idle")
-    while True:
-      time.sleep(60)
+  while True:
+    time.sleep(60)
+
+
+if __name__ == "__main__":
+  main()
