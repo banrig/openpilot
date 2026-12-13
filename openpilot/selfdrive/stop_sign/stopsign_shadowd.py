@@ -47,8 +47,9 @@ MAX_DECEL = 2.5  # m/s^2: a stop needing more is not made (would_brake=false)
 LIVE = True  # really stop (through plannerd, see planner_hook.py); False = only log
 TESLA_DAS_ROAD = 605  # DAS_road on bus 2: byte 2 = distance to Tesla's stop line in METRES (the dbc says 0.5 m,
                       # but on this car it falls 1 unit per metre driven); >= 250 means none / far
-EDGE_MAX_PAST_SIGN = 3.0  # m: Tesla's line is trusted only up to this far past the sign (intersections are 0-3 m past)
-EDGE_MIN_BEFORE_SIGN = 1.0  # m: ...and at most this far before it
+EDGE_MAX_PAST_SIGN = 12.0  # m: Tesla's line is trusted up to this far past the sign (seen: 0-11 m, drivers stop there)
+EDGE_MIN_BEFORE_SIGN = 2.0  # m: ...and at most this far before it
+TESLA_TRUST_DIST = 30.0  # m: Tesla's line wanders further out (-7..+16 m), so only nearer values are used
 
 
 def log(kind: str, **kw) -> None:
@@ -303,12 +304,12 @@ def main() -> None:
       if len(sure) >= CONFIRM_N and odo > done_until and (plan is None or not plan["hold"]):
         p_sign = float(np.median([x[1] + x[2] for x in sure]))  # where the sign stands
         tl = tesla.current()
-        if tl is not None:
+        if tl is not None and tl <= TESLA_TRUST_DIST:
           p_line = odo + CAM_TO_BUMPER + tl  # Tesla measures from the front bumper
           p_edge = min(max(p_line, p_sign - EDGE_MIN_BEFORE_SIGN), p_sign + EDGE_MAX_PAST_SIGN)
           src = "tesla" if abs(p_edge - p_line) < 0.01 else "tesla_clamped"
         else:
-          p_line, p_edge, src = None, p_sign, "sign"
+          p_line, p_edge, src = None, p_sign, ("sign" if tl is None else "sign_tesla_far")
         target = p_edge - MARGIN - CAM_TO_BUMPER  # camera odometry when the bumper is MARGIN before the edge
         dist_left = target - odo
         a_req = v * v / (2.0 * max(dist_left, 0.1))
@@ -318,8 +319,8 @@ def main() -> None:
           plan = {"target_odo": target, "src": src, "live": bool(LIVE and ok), "hold": False}
           if not ok:
             done_until = target + 20.0  # skipped: no live stop for this sign
-        elif plan["live"] and v * v / (2.0 * max(target - odo, 0.1)) <= MAX_DECEL:
-          plan["target_odo"], plan["src"] = target, src  # refine only while it stays gentle
+        elif plan["live"] and (target >= plan["target_odo"] or v * v / (2.0 * max(target - odo, 0.1)) <= MAX_DECEL):
+          plan["target_odo"], plan["src"] = target, src  # further on: always; nearer: only while it stays gentle
         if first or n_checks % 2 == 0:
           log("plan", src=src, live=plan["live"], bumper_dist_m=round(dist_left, 1), a_req=round(a_req, 2), v_kph=round(v * 3.6, 1),
               would_brake=bool(a_req <= MAX_DECEL), model_slowing=bool(model_slowing), long_active=long_active,
