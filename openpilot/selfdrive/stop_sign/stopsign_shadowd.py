@@ -36,6 +36,15 @@ MIN_V = 1.0  # m/s: no checks while standing still
 # crop of the frame (fractions of width/height): the right-hand two thirds, the middle band
 CROP_X = (0.40, 1.00)
 CROP_Y = (0.20, 0.78)
+# shadow stop plan (logged only)
+CAM_TO_BUMPER = 2.0  # m from the windshield camera to the front bumper (Model Y, approx.)
+MARGIN = 1.0  # m: the bumper should stop this far before the target (Tesla's stop line, else the sign)
+CONFIRM_N = 2  # sightings with score >= CONFIRM_SCORE within SIGHT_WINDOW s confirm a sign
+CONFIRM_SCORE = 0.5
+SIGHT_WINDOW = 3.0
+MAX_V = 55 / 3.6  # m/s: faster than this we never plan a stop (signs of side roads)
+MAX_DECEL = 2.5  # m/s^2: a stop needing more is not planned (would_brake=false)
+TESLA_DAS_ROAD = 605  # DAS_road: DAS_stopLineDist = byte 2 * 0.5 m (tesla_model3_party.dbc)
 
 
 def log(kind: str, **kw) -> None:
@@ -128,6 +137,34 @@ def crop_rgb(buf):
   return np.clip(rgb, 0, 255).astype(np.uint8), (x0, y0, step)
 
 
+class TeslaStopLine:
+  """Latest DAS_stopLineDist seen on the party buses (0, 2); None if not sent or 0."""
+  def __init__(self):
+    self.val, self.t = None, 0.0
+
+  def update(self, sock, decode: bool) -> None:
+    from openpilot.cereal import log as capnp_log
+    msgs = []
+    while True:
+      dat = sock.receive(non_blocking=True)
+      if dat is None:
+        break
+      msgs.append(dat)
+    if not decode or not msgs:
+      return
+    for dat in msgs[-20:]:
+      with capnp_log.Event.from_bytes(dat) as evt:
+        for c in evt.can:
+          if c.address == TESLA_DAS_ROAD and c.src in (0, 2) and len(c.dat) >= 3:
+            d = c.dat[2] * 0.5
+            self.val, self.t = (d if d > 0 else None), time.monotonic()
+
+  def current(self):
+    if self.val is None or time.monotonic() - self.t > 1.0:
+      return None
+    return round(self.val, 1)
+
+
 def focal_length(W: int) -> float:
   try:
     from openpilot.common.transformations.camera import DEVICE_CAMERAS
@@ -154,15 +191,19 @@ def main() -> None:
   from openpilot.cereal.visionipc import VisionStreamType
 
   det = Detector(ort)
-  sm = messaging.SubMaster(["carState", "selfdriveState"])
+  sm = messaging.SubMaster(["carState", "selfdriveState", "longitudinalPlan"])
+  can_sock = messaging.sub_sock("can", timeout=0)
+  tesla = TeslaStopLine()
   client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD, True)
   while not client.connect(False):
     time.sleep(0.2)
   f = None
-  log("start", model=MODEL_PATH.name, sign_h=SIGN_H, crop_x=CROP_X, crop_y=CROP_Y)
+  log("start", model=MODEL_PATH.name, sign_h=SIGN_H, crop_x=CROP_X, crop_y=CROP_Y, version=2)
 
   odo, last_t = 0.0, time.monotonic()
   last_sign = None  # (odo at detection, estimated distance m, wall time)
+  sightings = []  # recent (wall time, odo, dist, score) of one sign
+  plan = None  # what the stop would do: dict with the target position (odometry, bumper) etc.
   stopped = False
   next_check = 0.0
   n_checks, busy = 0, 0.0
@@ -172,20 +213,35 @@ def main() -> None:
     v = max(sm["carState"].vEgo, 0.0)
     odo += v * (now - last_t)
     last_t = now
+    # Tesla's own stop line distance (DAS_road): only decoded while a sign is near, otherwise the socket is just drained
+    tesla.update(can_sock, decode=last_sign is not None or plan is not None)
+    lp = sm["longitudinalPlan"]
+    model_slowing = lp.aTarget < -0.2 or (len(lp.speeds) and min(lp.speeds) < v - 1.5)
 
     # standstill after a sign: where did we stop relative to it?
     if v < 0.1 and not stopped:
       stopped = True
       if last_sign is not None and odo - last_sign[0] < STOP_WINDOW:
-        rem = last_sign[1] - (odo - last_sign[0])  # >0: stopped before the sign
-        log("stop", before_sign_m=round(rem, 1), engaged=bool(sm["selfdriveState"].enabled),
-            since_seen_s=round(time.time() - last_sign[2], 1))  # noqa: TID251
+        rem = last_sign[1] - (odo - last_sign[0])  # >0: camera stopped before the sign
+        extra = {}
+        if plan is not None:
+          extra = {"plan_src": plan["src"], "vs_plan_m": round(plan["target_odo"] - odo, 1)}  # >0: stopped before the target
+        tl = tesla.current()
+        log("stop", before_sign_m=round(rem, 1), bumper_before_sign_m=round(rem - CAM_TO_BUMPER, 1),
+            tesla_line_m=tl, engaged=bool(sm["selfdriveState"].enabled),
+            long_active=bool(sm["selfdriveState"].active), since_seen_s=round(time.time() - last_sign[2], 1), **extra)  # noqa: TID251
         last_sign = None
+        plan = None
+        sightings = []
     elif v > 0.5:
       stopped = False
     if last_sign is not None and odo - last_sign[0] > STOP_WINDOW:
-      last_sign = None
+      last_sign, plan, sightings = None, None, []
+    if plan is not None and odo > plan["target_odo"] + 15:
+      log("passed", plan_src=plan["src"], v_kph=round(v * 3.6, 1))  # drove on without stopping
+      plan = None
 
+    period = PERIOD_SIGN if (last_sign is not None or model_slowing) else PERIOD_IDLE
     if v < MIN_V or now < next_check:
       time.sleep(0.05)
       continue
@@ -199,19 +255,33 @@ def main() -> None:
     hit = det.detect(rgb)
     busy += time.monotonic() - t0
     n_checks += 1
-    near = last_sign is not None
-    next_check = now + (PERIOD_SIGN if (hit or near) else PERIOD_IDLE)
+    next_check = now + (PERIOD_SIGN if hit else period)
     if hit:
       score, cx, cy, bw, bh = hit
       h_px = bh * step  # box height in full-resolution pixels
       dist = f * SIGN_H / max(h_px, 1.0)
       last_sign = (odo, dist, time.time())  # noqa: TID251
+      sightings = [x for x in sightings if time.time() - x[0] < SIGHT_WINDOW] + [(time.time(), odo, dist, score)]  # noqa: TID251
       log("sign", score=round(score, 2), dist_m=round(dist, 1), box_h_px=round(h_px, 1),
           x_px=round(x0 + cx * step), y_px=round(y0 + cy * step), v_kph=round(v * 3.6, 1),
-          engaged=bool(sm["selfdriveState"].enabled))
+          engaged=bool(sm["selfdriveState"].enabled), model_slowing=bool(model_slowing), tesla_line_m=tesla.current())
+
+      # would we stop for it? (shadow: only logged)
+      sure = [x for x in sightings if x[3] >= CONFIRM_SCORE]
+      if plan is None and len(sure) >= CONFIRM_N and v < MAX_V and model_slowing:
+        sign_odo = float(np.median([x[1] + x[2] for x in sure]))  # camera odometry of the sign
+        tl = tesla.current()
+        if tl is not None and 1.0 < tl < 80.0 and abs((odo + tl) - (sign_odo - CAM_TO_BUMPER)) < 12.0:
+          target, src = odo + tl - MARGIN, "tesla"  # Tesla's line is taken as measured from the front bumper
+        else:
+          target, src = sign_odo - CAM_TO_BUMPER - MARGIN, "sign"
+        dist_left = target - odo - CAM_TO_BUMPER  # bumper distance to the target
+        a_req = v * v / (2.0 * max(dist_left, 0.1))
+        plan = {"target_odo": target + CAM_TO_BUMPER, "src": src}  # stored as camera odometry
+        log("plan", src=src, bumper_dist_m=round(dist_left, 1), a_req=round(a_req, 2), v_kph=round(v * 3.6, 1),
+            would_brake=bool(a_req <= MAX_DECEL), sign_dist_m=round(sign_odo - odo, 1), tesla_line_m=tl, n=len(sure))
     if n_checks % 300 == 0:
       log("load", checks=n_checks, avg_ms=round(1000 * busy / n_checks))
-
 
 if __name__ == "__main__":
   try:
