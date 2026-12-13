@@ -44,7 +44,10 @@ CONFIRM_SCORE = 0.5
 SIGHT_WINDOW = 3.0
 MAX_V = 55 / 3.6  # m/s: faster than this we never plan a stop (signs of side roads)
 MAX_DECEL = 2.5  # m/s^2: a stop needing more is not planned (would_brake=false)
-TESLA_DAS_ROAD = 605  # DAS_road: DAS_stopLineDist = byte 2 * 0.5 m (tesla_model3_party.dbc)
+TESLA_DAS_ROAD = 605  # DAS_road on bus 2: byte 2 = distance to Tesla's stop line in METRES (the dbc says 0.5 m,
+                      # but on this car it falls 1 unit per metre driven); >= 250 means none / far
+EDGE_MAX_PAST_SIGN = 3.0  # m: Tesla's line is trusted only up to this far past the sign (intersections are 0-3 m past)
+EDGE_MIN_BEFORE_SIGN = 1.0  # m: ...and at most this far before it
 
 
 def log(kind: str, **kw) -> None:
@@ -155,9 +158,9 @@ class TeslaStopLine:
     for dat in msgs[-20:]:
       with capnp_log.Event.from_bytes(dat) as evt:
         for c in evt.can:
-          if c.address == TESLA_DAS_ROAD and c.src in (0, 2) and len(c.dat) >= 3:
-            d = c.dat[2] * 0.5
-            self.val, self.t = (d if d > 0 else None), time.monotonic()
+          if c.address == TESLA_DAS_ROAD and c.src == 2 and len(c.dat) == 6:
+            raw = c.dat[2]
+            self.val, self.t = (float(raw) if raw < 250 else None), time.monotonic()
 
   def current(self):
     if self.val is None or time.monotonic() - self.t > 1.0:
@@ -266,20 +269,27 @@ def main() -> None:
           x_px=round(x0 + cx * step), y_px=round(y0 + cy * step), v_kph=round(v * 3.6, 1),
           engaged=bool(sm["selfdriveState"].enabled), model_slowing=bool(model_slowing), tesla_line_m=tesla.current())
 
-      # would we stop for it? (shadow: only logged)
+      # would we stop for it? (shadow: only logged). Positions are along the road in camera odometry (odo).
       sure = [x for x in sightings if x[3] >= CONFIRM_SCORE]
-      if plan is None and len(sure) >= CONFIRM_N and v < MAX_V and model_slowing:
-        sign_odo = float(np.median([x[1] + x[2] for x in sure]))  # camera odometry of the sign
+      if len(sure) >= CONFIRM_N and v < MAX_V and model_slowing:
+        p_sign = float(np.median([x[1] + x[2] for x in sure]))  # where the sign stands
         tl = tesla.current()
-        if tl is not None and 1.0 < tl < 80.0 and abs((odo + tl) - (sign_odo - CAM_TO_BUMPER)) < 12.0:
-          target, src = odo + tl - MARGIN, "tesla"  # Tesla's line is taken as measured from the front bumper
+        if tl is not None:
+          p_line = odo + CAM_TO_BUMPER + tl  # Tesla measures from the front bumper
+          p_edge = min(max(p_line, p_sign - EDGE_MIN_BEFORE_SIGN), p_sign + EDGE_MAX_PAST_SIGN)
+          src = "tesla" if abs(p_edge - p_line) < 0.01 else "tesla_clamped"
         else:
-          target, src = sign_odo - CAM_TO_BUMPER - MARGIN, "sign"
-        dist_left = target - odo - CAM_TO_BUMPER  # bumper distance to the target
+          p_line, p_edge, src = None, p_sign, "sign"
+        target = p_edge - MARGIN - CAM_TO_BUMPER  # camera odometry when the bumper is MARGIN before the edge
+        dist_left = target - odo
         a_req = v * v / (2.0 * max(dist_left, 0.1))
-        plan = {"target_odo": target + CAM_TO_BUMPER, "src": src}  # stored as camera odometry
-        log("plan", src=src, bumper_dist_m=round(dist_left, 1), a_req=round(a_req, 2), v_kph=round(v * 3.6, 1),
-            would_brake=bool(a_req <= MAX_DECEL), sign_dist_m=round(sign_odo - odo, 1), tesla_line_m=tl, n=len(sure))
+        first = plan is None
+        plan = {"target_odo": target, "src": src}
+        if first or n_checks % 2 == 0:
+          log("plan", src=src, bumper_dist_m=round(dist_left, 1), a_req=round(a_req, 2), v_kph=round(v * 3.6, 1),
+              would_brake=bool(a_req <= MAX_DECEL), sign_ahead_m=round(p_sign - odo - CAM_TO_BUMPER, 1),
+              tesla_line_m=tl, edge_past_sign_m=round(p_edge - p_sign, 1),
+              tesla_past_sign_m=(round(p_line - p_sign, 1) if p_line is not None else None), n=len(sure), first=first)
     if n_checks % 300 == 0:
       log("load", checks=n_checks, avg_ms=round(1000 * busy / n_checks))
 
