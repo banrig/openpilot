@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop sign detector in SHADOW mode: it only writes to the log, it never brakes or steers.
+"""Stop sign detector and stop: with LIVE it stops the car ~1 m before the intersection edge and holds until gas.
 
 What it does, about once a second while onroad (twice a second once a sign was seen):
   - takes the narrow road camera frame (right-hand part of the picture, where Slovak STOP signs stand),
@@ -43,7 +43,8 @@ CONFIRM_N = 2  # sightings with score >= CONFIRM_SCORE within SIGHT_WINDOW s con
 CONFIRM_SCORE = 0.5
 SIGHT_WINDOW = 3.0
 MAX_V = 55 / 3.6  # m/s: faster than this we never plan a stop (signs of side roads)
-MAX_DECEL = 2.5  # m/s^2: a stop needing more is not planned (would_brake=false)
+MAX_DECEL = 2.5  # m/s^2: a stop needing more is not made (would_brake=false)
+LIVE = True  # really stop (through plannerd, see planner_hook.py); False = only log
 TESLA_DAS_ROAD = 605  # DAS_road on bus 2: byte 2 = distance to Tesla's stop line in METRES (the dbc says 0.5 m,
                       # but on this car it falls 1 unit per metre driven); >= 250 means none / far
 EDGE_MAX_PAST_SIGN = 3.0  # m: Tesla's line is trusted only up to this far past the sign (intersections are 0-3 m past)
@@ -194,32 +195,56 @@ def main() -> None:
   from openpilot.cereal.visionipc import VisionStreamType
 
   det = Detector(ort)
-  sm = messaging.SubMaster(["carState", "selfdriveState", "longitudinalPlan"])
+  sm = messaging.SubMaster(["carState", "selfdriveState", "longitudinalPlan", "carControl"])
+  pm = messaging.PubMaster(["customReservedRawData0"])
   can_sock = messaging.sub_sock("can", timeout=0)
   tesla = TeslaStopLine()
   client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD, True)
   while not client.connect(False):
     time.sleep(0.2)
   f = None
-  log("start", model=MODEL_PATH.name, sign_h=SIGN_H, crop_x=CROP_X, crop_y=CROP_Y, version=2)
+  log("start", model=MODEL_PATH.name, sign_h=SIGN_H, crop_x=CROP_X, crop_y=CROP_Y, version=3, live=LIVE)
 
   odo, last_t = 0.0, time.monotonic()
   last_sign = None  # (odo at detection, estimated distance m, wall time)
   sightings = []  # recent (wall time, odo, dist, score) of one sign
-  plan = None  # what the stop would do: dict with the target position (odometry, bumper) etc.
+  plan = None  # {"target_odo", "src", "live", "hold"}: the stop for the current sign
+  done_until = -1.0  # odo: no new plan before this (the sign we just stopped for / skipped)
   stopped = False
   next_check = 0.0
   n_checks, busy = 0, 0.0
+  last_pub = 0.0
   while True:
     sm.update(0)
     now = time.monotonic()
-    v = max(sm["carState"].vEgo, 0.0)
+    cs = sm["carState"]
+    v = max(cs.vEgo, 0.0)
     odo += v * (now - last_t)
     last_t = now
+    long_active = bool(sm["carControl"].longActive)
     # Tesla's own stop line distance (DAS_road): only decoded while a sign is near, otherwise the socket is just drained
     tesla.update(can_sock, decode=last_sign is not None or plan is not None)
     lp = sm["longitudinalPlan"]
     model_slowing = lp.aTarget < -0.2 or (len(lp.speeds) and min(lp.speeds) < v - 1.5)
+
+    # ---- live stop: keep it, hold it, or let it go ----
+    if plan is not None and plan["live"]:
+      if cs.gasPressed:
+        log("release" if plan["hold"] else "cancel", why="gas", v_kph=round(v * 3.6, 1), dist_m=round(plan["target_odo"] - odo, 1))
+        plan["live"] = False
+        done_until = plan["target_odo"] + 20.0
+      elif not long_active:
+        log("cancel", why="not_engaged", v_kph=round(v * 3.6, 1), dist_m=round(plan["target_odo"] - odo, 1))
+        plan["live"] = False
+        done_until = plan["target_odo"] + 20.0
+      elif not plan["hold"] and v < 0.1 and plan["target_odo"] - odo < 6.0:
+        plan["hold"] = True
+        log("hold", vs_plan_m=round(plan["target_odo"] - odo, 1))
+    if plan is not None and plan["live"] and now - last_pub > 0.05:
+      msg = messaging.new_message("customReservedRawData0")
+      msg.customReservedRawData0 = json.dumps({"dist": round(plan["target_odo"] - odo, 2), "hold": plan["hold"]}).encode()
+      pm.send("customReservedRawData0", msg)
+      last_pub = now
 
     # standstill after a sign: where did we stop relative to it?
     if v < 0.1 and not stopped:
@@ -228,25 +253,29 @@ def main() -> None:
         rem = last_sign[1] - (odo - last_sign[0])  # >0: camera stopped before the sign
         extra = {}
         if plan is not None:
-          extra = {"plan_src": plan["src"], "vs_plan_m": round(plan["target_odo"] - odo, 1)}  # >0: stopped before the target
-        tl = tesla.current()
+          extra = {"plan_src": plan["src"], "vs_plan_m": round(plan["target_odo"] - odo, 1), "live": plan["live"]}
         log("stop", before_sign_m=round(rem, 1), bumper_before_sign_m=round(rem - CAM_TO_BUMPER, 1),
-            tesla_line_m=tl, engaged=bool(sm["selfdriveState"].enabled),
-            long_active=bool(sm["selfdriveState"].active), since_seen_s=round(time.time() - last_sign[2], 1), **extra)  # noqa: TID251
+            tesla_line_m=tesla.current(), engaged=bool(sm["selfdriveState"].enabled),
+            long_active=long_active, since_seen_s=round(time.time() - last_sign[2], 1), **extra)  # noqa: TID251
         last_sign = None
-        plan = None
         sightings = []
+        if plan is not None and not plan["live"]:
+          done_until = max(done_until, plan["target_odo"] + 20.0)
+          plan = None
     elif v > 0.5:
       stopped = False
-    if last_sign is not None and odo - last_sign[0] > STOP_WINDOW:
+    if last_sign is not None and odo - last_sign[0] > STOP_WINDOW and (plan is None or not plan["live"]):
       last_sign, plan, sightings = None, None, []
-    if plan is not None and odo > plan["target_odo"] + 15:
-      log("passed", plan_src=plan["src"], v_kph=round(v * 3.6, 1))  # drove on without stopping
+    if plan is not None and not plan["hold"] and odo > plan["target_odo"] + 5:
+      log("passed", plan_src=plan["src"], v_kph=round(v * 3.6, 1), live=plan["live"])  # drove on without stopping
+      done_until = plan["target_odo"] + 20.0
+      plan = None
+    if plan is not None and not plan["live"] and odo > done_until:
       plan = None
 
     period = PERIOD_SIGN if (last_sign is not None or model_slowing) else PERIOD_IDLE
     if v < MIN_V or now < next_check:
-      time.sleep(0.05)
+      time.sleep(0.02)
       continue
     buf = client.recv(timeout_ms=100)
     if buf is None:
@@ -269,9 +298,9 @@ def main() -> None:
           x_px=round(x0 + cx * step), y_px=round(y0 + cy * step), v_kph=round(v * 3.6, 1),
           engaged=bool(sm["selfdriveState"].enabled), model_slowing=bool(model_slowing), tesla_line_m=tesla.current())
 
-      # would we stop for it? (shadow: only logged). Positions are along the road in camera odometry (odo).
+      # plan the stop. Positions are along the road in camera odometry (odo).
       sure = [x for x in sightings if x[3] >= CONFIRM_SCORE]
-      if len(sure) >= CONFIRM_N and v < MAX_V and model_slowing:
+      if len(sure) >= CONFIRM_N and odo > done_until and (plan is None or not plan["hold"]):
         p_sign = float(np.median([x[1] + x[2] for x in sure]))  # where the sign stands
         tl = tesla.current()
         if tl is not None:
@@ -284,11 +313,17 @@ def main() -> None:
         dist_left = target - odo
         a_req = v * v / (2.0 * max(dist_left, 0.1))
         first = plan is None
-        plan = {"target_odo": target, "src": src}
+        if first:
+          ok = v < MAX_V and model_slowing and a_req <= MAX_DECEL and long_active
+          plan = {"target_odo": target, "src": src, "live": bool(LIVE and ok), "hold": False}
+          if not ok:
+            done_until = target + 20.0  # skipped: no live stop for this sign
+        elif plan["live"] and v * v / (2.0 * max(target - odo, 0.1)) <= MAX_DECEL:
+          plan["target_odo"], plan["src"] = target, src  # refine only while it stays gentle
         if first or n_checks % 2 == 0:
-          log("plan", src=src, bumper_dist_m=round(dist_left, 1), a_req=round(a_req, 2), v_kph=round(v * 3.6, 1),
-              would_brake=bool(a_req <= MAX_DECEL), sign_ahead_m=round(p_sign - odo - CAM_TO_BUMPER, 1),
-              tesla_line_m=tl, edge_past_sign_m=round(p_edge - p_sign, 1),
+          log("plan", src=src, live=plan["live"], bumper_dist_m=round(dist_left, 1), a_req=round(a_req, 2), v_kph=round(v * 3.6, 1),
+              would_brake=bool(a_req <= MAX_DECEL), model_slowing=bool(model_slowing), long_active=long_active,
+              sign_ahead_m=round(p_sign - odo - CAM_TO_BUMPER, 1), tesla_line_m=tl, edge_past_sign_m=round(p_edge - p_sign, 1),
               tesla_past_sign_m=(round(p_line - p_sign, 1) if p_line is not None else None), n=len(sure), first=first)
     if n_checks % 300 == 0:
       log("load", checks=n_checks, avg_ms=round(1000 * busy / n_checks))
