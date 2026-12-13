@@ -40,7 +40,8 @@ class DesireHelper:
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
-    below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
+    # banrig: in town a blinker under 45 km/h is a turn (Lane Turn Desire), so no lane change below that speed there
+    below_lane_change_speed = v_ego < max(LANE_CHANGE_SPEED_MIN, self.lane_turn_controller.turn_speed())
 
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
