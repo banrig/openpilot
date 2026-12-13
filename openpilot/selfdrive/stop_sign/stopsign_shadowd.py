@@ -38,7 +38,7 @@ CROP_X = (0.40, 1.00)
 CROP_Y = (0.20, 0.78)
 # shadow stop plan (logged only)
 CAM_TO_BUMPER = 2.0  # m from the windshield camera to the front bumper (Model Y, approx.)
-MARGIN = 1.0  # m: the bumper should stop this far before the target (Tesla's stop line, else the sign)
+MARGIN = 2.0  # m: the bumper should stop this far before the target (Tesla's stop line, else the sign)
 GO_UNTIL_V = 4.0  # m/s: after the release, stop overriding the model's stop once moving this fast
 GO_UNTIL_M = 12.0  # m: ... or once this far past the stop
 GO_UNTIL_S = 10.0  # s: ... or after this long
