@@ -13,6 +13,8 @@ MAX_DECEL = 2.5  # m/s^2
 HOLD_ACCEL = -1.0  # m/s^2 while standing at the sign
 STALE = 0.3  # s
 MIN_DIST = 0.4  # m
+GO_ACCEL = 0.6  # m/s^2: pulling away after the driver pressed the gas at the sign
+GO_LEAD_MIN = 6.0  # m: a car closer than this ahead -> leave it to the model
 GAIN = 1.1  # brake a bit more than needed early, so the deceleration eases off towards the stop
 
 
@@ -28,11 +30,20 @@ class StopSignHook:
         self.t = time.monotonic()
       if self.req is None or time.monotonic() - self.t > STALE:
         return a_target, should_stop, False
+      if self.req.get("go"):
+        # the driver pressed the gas at the sign: do not let the model stop again at the same junction,
+        # unless something is right in front of us
+        lead = sm["radarState"].leadOne
+        if lead.status and lead.dRel < GO_LEAD_MIN:
+          return a_target, should_stop, False
+        return max(a_target, GO_ACCEL if v_ego < 2.0 else min(GO_ACCEL, 0.3)), False, True
       if self.req.get("hold"):
         return min(a_target, HOLD_ACCEL), True, True
       d = float(self.req["dist"])
       if d <= MIN_DIST:
-        return min(a_target, -1.2 if v_ego > 0.3 else HOLD_ACCEL), True, True
+        if v_ego > 0.3:
+          return min(a_target, -1.2), should_stop, True
+        return min(a_target, -0.6), should_stop or v_ego < 0.1, True  # gentle last creep; standstill logic only once stopped
       a_need = v_ego * v_ego / (2.0 * d)
       if a_need < 0.2:
         return a_target, should_stop, False  # far enough: leave it to the model

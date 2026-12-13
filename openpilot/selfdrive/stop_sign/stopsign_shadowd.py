@@ -39,6 +39,9 @@ CROP_Y = (0.20, 0.78)
 # shadow stop plan (logged only)
 CAM_TO_BUMPER = 2.0  # m from the windshield camera to the front bumper (Model Y, approx.)
 MARGIN = 1.0  # m: the bumper should stop this far before the target (Tesla's stop line, else the sign)
+GO_UNTIL_V = 4.0  # m/s: after the release, stop overriding the model's stop once moving this fast
+GO_UNTIL_M = 12.0  # m: ... or once this far past the stop
+GO_UNTIL_S = 10.0  # s: ... or after this long
 CONFIRM_N = 2  # sightings with score >= CONFIRM_SCORE within SIGHT_WINDOW s confirm a sign
 CONFIRM_SCORE = 0.5
 SIGHT_WINDOW = 3.0
@@ -210,6 +213,7 @@ def _main() -> None:
   last_sign = None  # (odo at detection, estimated distance m, wall time)
   sightings = []  # recent (wall time, odo, dist, score) of one sign
   plan = None  # {"target_odo", "src", "live", "hold"}: the stop for the current sign
+  go = None  # {"odo", "t"}: set when the driver releases a hold with the gas
   done_until = -1.0  # odo: no new plan before this (the sign we just stopped for / skipped)
   stopped = False
   next_check = 0.0
@@ -232,6 +236,8 @@ def _main() -> None:
     if plan is not None and plan["live"]:
       if cs.gasPressed:
         log("release" if plan["hold"] else "cancel", why="gas", v_kph=round(v * 3.6, 1), dist_m=round(plan["target_odo"] - odo, 1))
+        if plan["hold"]:
+          go = {"odo": odo, "t": now}  # the driver said go: keep the model from stopping again at this junction
         plan["live"] = False
         done_until = plan["target_odo"] + 20.0
       elif not long_active:
@@ -241,6 +247,16 @@ def _main() -> None:
       elif not plan["hold"] and v < 0.1 and plan["target_odo"] - odo < 6.0:
         plan["hold"] = True
         log("hold", vs_plan_m=round(plan["target_odo"] - odo, 1))
+    # ---- after the release: "go" until the car is moving and across the junction ----
+    if go is not None:
+      if not sm["selfdriveState"].enabled or cs.brakePressed or v > GO_UNTIL_V or odo - go["odo"] > GO_UNTIL_M or now - go["t"] > GO_UNTIL_S:
+        log("go_end", v_kph=round(v * 3.6, 1), moved_m=round(odo - go["odo"], 1), s=round(now - go["t"], 1), long_active=long_active)
+        go = None
+      elif now - last_pub > 0.05:
+        msg = messaging.new_message(None, valid=True)
+        msg.customReservedRawData0 = json.dumps({"go": True}).encode()
+        pm.send("customReservedRawData0", msg)
+        last_pub = now
     if plan is not None and plan["live"] and now - last_pub > 0.05:
       msg = messaging.new_message(None, valid=True)  # a Data field: set it, do not init() it
       msg.customReservedRawData0 = json.dumps({"dist": round(plan["target_odo"] - odo, 2), "hold": plan["hold"]}).encode()
